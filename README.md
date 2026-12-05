@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.1.0-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.3.0-blue">
   <img alt="go" src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go">
   <img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey">
@@ -97,9 +97,17 @@ curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/i
 
 ```bash
 # 指定版本 / 目录
-curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.1.0
+curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.3.0
 curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --dir ~/.local/bin
 ```
+
+**或用 Homebrew**（macOS / Linux）：
+
+```bash
+brew install ButterFuture/tap/goquark
+```
+
+用 `brew upgrade goquark` 升级；`goquark update` 和 TUI 里的更新会自动改用它。
 
 **或手动下载 Release：**
 
@@ -113,8 +121,8 @@ curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/i
 4. `chmod +x goquark_*` 后移到 `PATH` 中，并重命名为 `goquark`
 
 ```bash
-chmod +x goquark_1.1.0_linux_amd64
-sudo mv goquark_1.1.0_linux_amd64 /usr/local/bin/goquark
+chmod +x goquark_1.3.0_linux_amd64
+sudo mv goquark_1.3.0_linux_amd64 /usr/local/bin/goquark
 ```
 
 安装完成后，**推荐直接启动 TUI**：
@@ -123,7 +131,15 @@ sudo mv goquark_1.1.0_linux_amd64 /usr/local/bin/goquark
 goquark tui
 ```
 
-升级：重新执行安装脚本，或使用 `goquark update --yes`（TUI 内也可检查更新）。
+升级：重新执行安装脚本，或使用 `goquark update --yes`（TUI 内也可检查更新）。通过 Homebrew 安装的，`goquark update` 和 TUI 内的更新会改为运行 `brew upgrade goquark`。
+
+**macOS 启动器（可选）**：`GoQuark.app` 放在 `~/Applications`，从访达、启动台或程序坞双击即可在「终端」里打开 TUI。
+
+- 一键安装时会询问是否添加（默认不添加）；加 `--app` 直接添加、`--no-app` 跳过询问。
+- 没在安装时回答过的，TUI 第一次启动会问一次；之后随时可以在 TUI 的 `i` 信息页按 `a` 添加，已添加的按 `x` 移除。
+- 命令行：`goquark app install` 添加，`goquark app status` 查看，`goquark app remove` 移除。
+
+启动器只是调用已安装的 `goquark`，不包含程序本身，升级后无需重新生成；它在本机生成，不会被 macOS 拦截。
 
 <details>
 <summary>自行编译（可选，需 Go 工具链）</summary>
@@ -169,6 +185,11 @@ goquark version
 | 覆盖方式 | 环境变量 `GOQUARK_CONFIG` 或参数 `-config` |
 | 默认下载目录 | `~/Downloads/GoQuark`（可用 `download_dir` / `GOQUARK_DOWNLOAD_DIR`） |
 | 同时下载文件数 | 默认 3，其余排队；配置文件里的 `max_downloads` 可改为 1–10，MCP 也可修改 |
+| 单文件分片并发 | 配置文件里的 `concurrency` 可设 1–12，任何账号都按设定值；不设则普通账号 4、会员 12。所有下载合计最多 12 个 CDN 请求，MCP 也可修改 |
+
+新下载的文件达到 8 MiB 才分片，以下使用单流并支持续传；旧版已分片的任务继续按原分片恢复。设备标识与客户端兼容性的边界见 [兼容性说明](docs/CLIENT_COMPATIBILITY.md)。
+
+新设备名使用本机机型名（macOS）或厂商名（Windows）及真实用户名，已有有效名称保留。新本地 GUID 使用 UUID v4，旧标识与登录态继续沿用。外部安全组件提供的业务标识可放在 `device.wsguid`，加密登录标识放在 `device.login_ut`；两者用途不同，设备信息输出会隐藏这两个字段。
 
 登录态与 Cookie **仅保存在本机**。请勿把含 Cookie 的配置提交到 Git 或发给他人。
 
@@ -191,7 +212,7 @@ goquark version
 文件与文件夹可以混选。所选文件夹的名称、各级子目录和空文件夹都会保留，选中 `资料` 后保存为 `下载目录/资料/子目录/文件`。
 下载中心里，一次下载的文件夹只占一行，显示整个文件夹的进度，回车或双击可逐层展开。每一层都是文件夹在上、文件在下，各自按 下载中 → 失败 → 排队 → 已暂停 → 已完成 排列；状态变化后先原地显示，约 4 秒后再移到新位置，暂停的任务留在原处。1.0.6 下载、仍在历史记录里的文件夹，升级后同样按文件夹显示。同时下载的文件数见上表的 `max_downloads`，单个文件的分块并发（`concurrency`）是另一项设置。CLI 与 MCP 的下载入口目前只接受文件。
 
-下载统一由后台的下载服务管理：TUI、MCP 与 `goquark download` 共用同一个下载队列和下载记录，同时开着也不会互相覆盖。服务在第一次下载时自动启动，没有下载、也没有 GoQuark 连着时自行退出。更新 GoQuark 后，正在进行的下载不会中断，服务等它们结束再换成新版本。日志在配置目录的 `download-service.log`；设置 `GOQUARK_DOWNLOAD_SERVICE=off` 可让每个进程各自下载。
+下载统一由后台的下载服务管理：TUI、MCP 与 `goquark download` 共用同一个下载队列和下载记录，同时开着也不会互相覆盖。服务在第一次下载时自动启动，没有下载、也没有 GoQuark 连着时自行退出。更新 GoQuark 后，正在进行的下载不会中断，服务等它们结束再换成新版本。下载记录存在配置目录的 SQLite 数据库 `downloads.db`（旧版的 `downloads.json` 首次启动时自动导入），日志在 `download-service.log`；设置 `GOQUARK_DOWNLOAD_SERVICE=off` 可让每个进程各自下载。
 
 有下载在进行时第一次退出 TUI，会问你要暂停这些下载，还是让它们在后台继续下完；「下次不再询问」默认勾选。记住的选择存在 `config.json` 的 `tui_quit_downloads`（`pause` / `background`），删掉这一项或通过 MCP 工具 `goquark_download_settings` 设 `tui_quit: "ask"`，就会重新询问。
 
@@ -262,7 +283,7 @@ goquark version
 
 | 项目 | 说明 |
 |------|------|
-| 唯一来源 | 仓库根目录 [`VERSION`](VERSION)（当前 **1.1.0**） |
+| 唯一来源 | 仓库根目录 [`VERSION`](VERSION)（当前 **1.3.0**） |
 | 构建注入 | `scripts/build.sh` / CI 通过 `-ldflags` 写入二进制 |
 | 本地 `go run` | 未注入时显示 `dev` |
 
@@ -274,7 +295,7 @@ goquark version        # 查看已注入版本
 
 版本号遵循语义化版本：只含修复的发布加最后一位（1.1.0 → 1.1.1），加了或改了功能的发布加中间一位（1.1.x → 1.2.0），第一位留给不兼容的改动。1.0.6 之前每次发布都只加最后一位，从 1.1.0 起按这个规则走。
 
-发版建议：改功能 → 确认 → 更新 `VERSION` → 打 tag `v1.1.0` → CI / Release。
+发版建议：改功能 → 确认 → 更新 `VERSION` → 打 tag `v1.3.0` → CI / Release。
 
 ---
 

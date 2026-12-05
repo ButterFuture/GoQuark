@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -10,15 +11,25 @@ import (
 	"github.com/ButterFuture/GoQuark/internal/output"
 )
 
+// UCProfile exposes account fields from the signed UC endpoint without tickets.
+func UCProfile(ctx context.Context, c *client.Client) (map[string]any, error) {
+	result, err := c.UCProfile(ctx)
+	if err != nil {
+		return nil, err
+	}
+	data, _ := result["data"].(map[string]any)
+	return output.PublicUser(data), nil
+}
+
 // FileEntry is a simplified drive file row.
 type FileEntry struct {
-	FID      string `json:"fid"`
-	Name     string `json:"file_name"`
-	Size     int64  `json:"size"`
-	Dir      bool   `json:"dir"`
-	Updated  int64  `json:"updated_at"`
-	Path     string `json:"-"`
-	Raw      map[string]any
+	FID     string `json:"fid"`
+	Name    string `json:"file_name"`
+	Size    int64  `json:"size"`
+	Dir     bool   `json:"dir"`
+	Updated int64  `json:"updated_at"`
+	Path    string `json:"-"`
+	Raw     map[string]any
 }
 
 // UserInfo merges pan account + member capacity when available.
@@ -52,6 +63,7 @@ func UserInfo(c *client.Client) (map[string]any, error) {
 		"fetch_subscribe": {"true"},
 		"fetch_identity":  {"true"},
 		"_ch":             {"home"},
+		"mi":              {""},
 	}, nil)
 	if err == nil {
 		if md, ok := mem["data"].(map[string]any); ok {
@@ -87,6 +99,7 @@ func ListDir(c *client.Client, pdirFID string, page, size int) ([]FileEntry, err
 		size = 50
 	}
 	q := url.Values{}
+	q.Set("mi", "")
 	q.Set("pdir_fid", pdirFID)
 	q.Set("_page", strconv.Itoa(page))
 	q.Set("_size", strconv.Itoa(size))

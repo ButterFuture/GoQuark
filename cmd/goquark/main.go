@@ -64,6 +64,8 @@ func main() {
 		cmdDevice(args)
 	case "whoami":
 		cmdWhoami(args)
+	case "profile", "utoken":
+		cmdUC(cmd, args)
 	case "ls":
 		cmdLS(args)
 	case "download":
@@ -78,6 +80,8 @@ func main() {
 		if err := mcpserver.Run(Version); err != nil {
 			fatal(err)
 		}
+	case "app":
+		cmdApp(args)
 	case "update", "check-update", "upgrade":
 		cmdUpdate(args)
 	default:
@@ -127,12 +131,15 @@ Usage:
   goquark logout [--config PATH] [--json]   # ends the session; the device is kept
   goquark device [--config PATH] [--json]
   goquark whoami [--config PATH] [--json]
+  goquark profile [--config PATH] [--json]  # signed UC account profile
+  goquark utoken <create|parse> <content> [--share-secret VALUE] [--config PATH]
   goquark ls [PATH] [--config PATH] [--json]
   goquark download <remote-path|fid> <local-path> [--config PATH]
   goquark download <remote-path|fid> [--config PATH]   # saves to download_dir
   goquark downloads [--watch] [--config PATH] [--json]
   goquark update [--check] [--yes] [--allow-custom-repo] [--json]   # check / apply update from GitHub Release
   goquark tui [--config PATH]
+  goquark app <install|remove|status> [--dir DIR] [--json]   # macOS: GoQuark.app launcher
   goquark mcp
   goquark version
 
@@ -226,6 +233,11 @@ func cmdLogin(args []string) {
 		fmt.Println("token-only done")
 		return
 	}
+	// The PC client loads the drive right after login; do the same with one
+	// ordinary request. A failure here does not undo the login.
+	if _, err := api.UserInfo(client.New(cfg)); err != nil {
+		fmt.Println("[login] post-login request failed:", err)
+	}
 	fmt.Println("LOGIN OK")
 	fmt.Printf("cookies: %d keys\n", len(res.Cookies))
 	fmt.Printf("config: %s\n", cfg.Path())
@@ -284,7 +296,7 @@ func cmdLogout(args []string) {
 func cmdDevice(args []string) {
 	cfg, _, jsonFlag := loadCfg(args)
 	if output.WantJSON(jsonFlag) {
-		_ = output.PrintJSON(os.Stdout, cfg.Device)
+		_ = output.PrintJSON(os.Stdout, device.PublicProfile(cfg.Device))
 		return
 	}
 	fmt.Printf("设备名:   %s\n", cfg.Device.DeviceName)
@@ -292,6 +304,36 @@ func cmdDevice(args []string) {
 	fmt.Printf("系统:     %s %s (%s)\n", cfg.Device.Platform, cfg.Device.OSVersion, cfg.Device.Arch)
 	fmt.Printf("机器码:   %s\n", cfg.Device.MachineID)
 	fmt.Printf("创建时间: %s\n", cfg.Device.CreatedAt)
+}
+
+func cmdUC(command string, args []string) {
+	cfg, rest, _ := loadCfg(args)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	c := client.New(cfg)
+	var result map[string]any
+	var err error
+	if command == "profile" {
+		if len(rest) != 0 {
+			fatal(errors.New("usage: goquark profile [--config PATH] [--json]"))
+		}
+		result, err = api.UCProfile(ctx, c)
+	} else {
+		if len(rest) != 2 && (len(rest) != 4 || rest[2] != "--share-secret") {
+			fatal(errors.New("usage: goquark utoken <create|parse> <content> [--share-secret VALUE]"))
+		}
+		secret := ""
+		if len(rest) == 4 {
+			secret = rest[3]
+		}
+		result, err = c.Utoken(ctx, rest[0], rest[1], secret)
+	}
+	if err != nil {
+		fatal(err)
+	}
+	if err := output.PrintJSON(os.Stdout, result); err != nil {
+		fatal(err)
+	}
 }
 
 func cmdWhoami(args []string) {
@@ -653,7 +695,7 @@ func cmdUpdate(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	res, err := update.Check(ctx, Version, update.RepoFromEnv())
+	res, err := update.CheckFresh(ctx, Version, update.RepoFromEnv())
 	if err != nil {
 		fatal(err)
 	}
@@ -676,7 +718,11 @@ func cmdUpdate(args []string) {
 				"警告: 将从 %s 安装（非官方仓库 %s），来源由 GOQUARK_UPDATE_REPO 指定\n",
 				res.Repo, update.DefaultRepo)
 		}
-		fmt.Fprintf(os.Stderr, "正在下载 %s …\n", res.AssetName)
+		if res.InstalledVia == update.InstalledViaHomebrew {
+			fmt.Fprintf(os.Stderr, "通过 Homebrew 安装，正在运行 brew upgrade %s …（brew 先刷新索引，可能要几十秒）\n", update.BrewFormula)
+		} else {
+			fmt.Fprintf(os.Stderr, "正在下载 %s …\n", res.AssetName)
+		}
 		if err := update.ApplyWithOptions(ctx, res, update.ApplyOptions{
 			AllowCustomRepo: *allowCustomRepo,
 		}); err != nil {

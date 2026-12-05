@@ -24,6 +24,8 @@ Generated from `go.mod` / module LICENSE headers (verify against module cache wh
 | [github.com/mark3labs/mcp-go](https://github.com/mark3labs/mcp-go) | MIT | MCP server |
 | [github.com/refraction-networking/utls](https://github.com/refraction-networking/utls) | BSD-3-Clause | TLS (Go Authors / uTLS) |
 | [github.com/skip2/go-qrcode](https://github.com/skip2/go-qrcode) | MIT | QR code generation |
+| [golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys) | BSD-3-Clause | File lock of the download service on Windows |
+| [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) | BSD-3-Clause (SQLite itself: public domain) | Download history database, pure Go |
 
 ---
 
@@ -39,6 +41,7 @@ These appear via `go.mod` `// indirect` and are linked into typical builds:
 | github.com/charmbracelet/x/ansi | MIT |
 | github.com/charmbracelet/x/term | MIT |
 | github.com/cloudflare/circl | BSD-3-Clause |
+| github.com/dustin/go-humanize | MIT |
 | github.com/erikgeiser/coninput | MIT |
 | github.com/google/uuid | BSD-3-Clause |
 | github.com/klauspost/compress | BSD-3-Clause / multi (see module) |
@@ -49,14 +52,18 @@ These appear via `go.mod` `// indirect` and are linked into typical builds:
 | github.com/muesli/ansi | MIT |
 | github.com/muesli/cancelreader | MIT |
 | github.com/muesli/termenv | MIT |
+| github.com/ncruces/go-strftime | MIT |
+| github.com/remyoudompheng/bigfft | BSD-3-Clause |
 | github.com/rivo/uniseg | MIT |
 | github.com/sahilm/fuzzy | MIT |
 | github.com/spf13/cast | MIT |
 | github.com/yosida95/uritemplate/v3 | BSD-style (see module LICENSE) |
 | golang.org/x/crypto | BSD-3-Clause |
 | golang.org/x/sync | BSD-3-Clause |
-| golang.org/x/sys | BSD-3-Clause |
 | golang.org/x/text | BSD-3-Clause |
+| modernc.org/libc | BSD-3-Clause (includes MIT-licensed musl code) |
+| modernc.org/mathutil | BSD-3-Clause |
+| modernc.org/memory | BSD-3-Clause |
 
 ---
 

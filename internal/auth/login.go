@@ -13,21 +13,27 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ButterFuture/GoQuark/internal/client"
 	"github.com/ButterFuture/GoQuark/internal/config"
 	"github.com/ButterFuture/GoQuark/internal/demobuild"
 	"github.com/ButterFuture/GoQuark/internal/device"
+	"github.com/google/uuid"
 	"github.com/skip2/go-qrcode"
 )
 
 const (
 	clientID      = "386"
 	clientVer     = "1.2"
-	appVersion    = "3.24.0"
+	appVersion    = device.ClientVersion
 	channel       = "pckk@information_ch"
 	scanLoginPage = "https://su.quark.cn/4_eMHBJ"
 	uopBase       = "https://uop.quark.cn/cas/ajax"
 	panLoginURL   = "https://pan.quark.cn/desktop/account/login"
 )
+
+// Cookie jars belong to each login attempt; the connection pool can be shared.
+// In particular MCP polling must not open a fresh pool every two seconds.
+var loginTransport = client.NewBrowserTransport(false)
 
 // LoginResult is returned after a successful QR login.
 type LoginResult struct {
@@ -154,7 +160,7 @@ func LoginQR(cfg *config.Config, opt Options) (*LoginResult, error) {
 	}
 
 	jar, _ := cookiejar.New(nil)
-	hc := &http.Client{Timeout: 20 * time.Second, Jar: jar}
+	hc := &http.Client{Timeout: 20 * time.Second, Jar: jar, Transport: loginTransport}
 
 	opt.OnStatus("getTokenForQrcodeLogin")
 	token, err := getToken(hc, cfg)
@@ -227,26 +233,25 @@ func baseParams(cfg *config.Config) url.Values {
 	v.Set("pr", "ucpro")
 	v.Set("fr", "pc")
 	// Mac client: always darwin
-	v.Set("sys", "darwin")
+	sys := cfg.Device.Platform
+	if sys == "" {
+		sys = "darwin"
+	}
+	v.Set("sys", sys)
 	v.Set("client_id", clientID)
 	v.Set("v", clientVer)
-	v.Set("request_id", fmt.Sprintf("%d", time.Now().UnixNano()))
+	v.Set("request_id", uuid.NewString())
 	v.Set("uc_param_str", "utprfr")
-	// Official encrypts utdid; plain machine_id works for token API.
-	v.Set("ut", cfg.Device.MachineID)
-	// CRITICAL: device display name goes to mi.
-	// Official interceptor: if mi empty → window.user.deviceName; if still empty
-	// the server falls back to User-Agent (shows "Mozilla/5.0 (Macintosh...").
-	if cfg.Device.DeviceName != "" {
-		v.Set("mi", cfg.Device.DeviceName)
-	}
+	// Prefer the official encrypted UTDID if supplied. Otherwise keep the
+	// compatibility fallback stable and distinct from the local machine id.
+	v.Set("ut", device.LoginUT(cfg.Device))
 	return v
 }
 
 func setHeaders(req *http.Request, cfg *config.Config) {
-	req.Header.Set("User-Agent", device.UA(cfg.Device))
+	device.SetBrowserHeaders(req)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Referer", "https://pan.quark.cn/")
+	req.Header.Set("Referer", "https://pan.quark.cn")
 	req.Header.Set("Origin", "https://pan.quark.cn")
 }
 
@@ -257,6 +262,7 @@ func getToken(hc *http.Client, cfg *config.Config) (string, error) {
 		return "", err
 	}
 	setHeaders(req, cfg)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := hc.Do(req)
 	if err != nil {
 		return "", err
@@ -302,6 +308,7 @@ func pollTicket(hc *http.Client, cfg *config.Config, token string) (ticket strin
 		return "", 0, "", err
 	}
 	setHeaders(req, cfg)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := hc.Do(req)
 	if err != nil {
 		return "", 0, "", err
@@ -328,13 +335,11 @@ func panLogin(hc *http.Client, cfg *config.Config, st string) (json.RawMessage, 
 	q.Set("st", st)
 	q.Set("fr", "pc")
 	q.Set("pr", "ucpro")
-	// Register device name at login (same mi field as drive requests).
-	if cfg.Device.DeviceName != "" {
-		q.Set("mi", cfg.Device.DeviceName)
+	sys := cfg.Device.Platform
+	if sys == "" {
+		sys = "darwin"
 	}
-	if cfg.Device.MachineID != "" {
-		q.Set("ut", cfg.Device.MachineID)
-	}
+	q.Set("sys", sys)
 	u := panLoginURL + "?" + q.Encode()
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {

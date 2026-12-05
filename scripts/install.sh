@@ -6,27 +6,45 @@
 #   ./scripts/install.sh
 #   ./scripts/install.sh --version v1.0.0
 #   ./scripts/install.sh --dir ~/.local/bin
+#   ./scripts/install.sh --app        # macOS: also add GoQuark.app
+#   ./scripts/install.sh --app-only   # macOS: only add GoQuark.app
+#   ./scripts/install.sh --no-app     # macOS: do not ask about GoQuark.app
 #   GOQUARK_INSTALL_DIR=/opt/bin ./scripts/install.sh
+#
+# On macOS, run from a terminal without --app / --app-only / --no-app, it asks
+# whether to add GoQuark.app (default no). The answer is read from the
+# terminal, so this works with `curl … | bash` too.
 #
 # Env:
 #   GOQUARK_REPO          default ButterFuture/GoQuark
 #   GOQUARK_INSTALL_DIR   default: first writable of ~/.local/bin, /usr/local/bin
 #   GOQUARK_VERSION       e.g. v1.0.0 or 1.0.0 (default: latest)
+#   GOQUARK_APP_DIR       where --app puts GoQuark.app (default ~/Applications)
 set -euo pipefail
 
 REPO="${GOQUARK_REPO:-ButterFuture/GoQuark}"
 VERSION="${GOQUARK_VERSION:-}"
 INSTALL_DIR="${GOQUARK_INSTALL_DIR:-}"
+APP_DIR="${GOQUARK_APP_DIR:-${HOME}/Applications}"
 BIN_NAME="goquark"
+MAKE_APP=0
+APP_ONLY=0
+APP_CHOSEN=0
 
 usage() {
   cat <<'EOF'
 Install GoQuark from GitHub Releases.
 
-  ./scripts/install.sh [--version vX.Y.Z] [--dir DIR] [--help]
+  ./scripts/install.sh [--version vX.Y.Z] [--dir DIR] [--app | --app-only | --no-app] [--help]
 
   --version   Release tag (default: latest)
   --dir       Install directory (default: ~/.local/bin or /usr/local/bin)
+  --app       macOS: also add GoQuark.app to ~/Applications, which opens
+              `goquark tui` in Terminal from Finder, Launchpad or the Dock
+  --app-only  macOS: only add GoQuark.app, for goquark already installed
+              (found in --dir, then on PATH)
+  --no-app    macOS: do not add GoQuark.app and do not ask
+              (without any of these, a terminal run on macOS asks)
   --help      Show this help
 
 One-liner:
@@ -38,6 +56,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --version|-v) VERSION="${2:-}"; shift 2 ;;
     --dir|-d) INSTALL_DIR="${2:-}"; shift 2 ;;
+    --app) MAKE_APP=1; APP_CHOSEN=1; shift ;;
+    --app-only) MAKE_APP=1; APP_ONLY=1; APP_CHOSEN=1; shift ;;
+    --no-app) MAKE_APP=0; APP_CHOSEN=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -49,6 +70,42 @@ need() {
     exit 1
   }
 }
+
+# make_app BIN asks BIN (goquark) to write GoQuark.app: `goquark app install`
+# builds the launcher, with its icon, and records the answer in config.json so
+# the TUI does not ask again. Releases before the launcher lack the command.
+make_app() {
+  local bin="$1"
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "ERROR: --app is for macOS only" >&2
+    exit 1
+  fi
+  if ! "$bin" app install --dir "$APP_DIR"; then
+    echo "WARNING: could not add GoQuark.app; this goquark may predate the launcher." >&2
+    echo "         Update it (goquark update), then run: goquark app install" >&2
+    return 1
+  fi
+}
+
+# decline_app BIN records "no" so the TUI does not ask again. Best effort.
+decline_app() {
+  "$1" app decline >/dev/null 2>&1 || true
+}
+
+if [[ "$APP_ONLY" == "1" ]]; then
+  bin=""
+  if [[ -n "$INSTALL_DIR" && -x "${INSTALL_DIR}/${BIN_NAME}" ]]; then
+    bin="${INSTALL_DIR}/${BIN_NAME}"
+  elif command -v "$BIN_NAME" >/dev/null 2>&1; then
+    bin="$(command -v "$BIN_NAME")"
+  fi
+  if [[ -z "$bin" ]]; then
+    echo "ERROR: goquark not found; install it first, or pass --dir" >&2
+    exit 1
+  fi
+  make_app "$bin" || exit 1
+  exit 0
+fi
 
 need curl
 # sha256sum or shasum
@@ -174,6 +231,25 @@ chmod +x "${tmp}/${asset}"
 cp "${tmp}/${asset}" "${dest}.new"
 mv -f "${dest}.new" "$dest"
 chmod +x "$dest"
+
+# Ask on macOS when nothing was chosen. stdin is the script itself under
+# `curl … | bash`, so read from the terminal; without one (CI, scripts) skip.
+if [[ "$APP_CHOSEN" == "0" && "$(uname -s)" == "Darwin" ]] && { : </dev/tty; } 2>/dev/null; then
+  printf 'Add GoQuark.app to %s (open the TUI from Finder/Launchpad/Dock)? [y/N] ' "$APP_DIR" >/dev/tty
+  answer=""
+  read -r answer </dev/tty || answer=""
+  case "$answer" in
+    [yY]|[yY][eE][sS]) MAKE_APP=1 ;;
+  esac
+fi
+
+if [[ "$MAKE_APP" == "1" ]]; then
+  make_app "$dest" || true
+elif [[ "$(uname -s)" == "Darwin" && ( "$APP_CHOSEN" == "1" || -n "${answer+x}" ) ]]; then
+  # Answered no, or --no-app: remember it. Not asked at all (no terminal):
+  # leave the question to the TUI.
+  decline_app "$dest"
+fi
 
 echo
 echo "Installed: $dest"

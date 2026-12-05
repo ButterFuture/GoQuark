@@ -180,10 +180,13 @@ func TestRestartWaitsForDownloads(t *testing.T) {
 	default:
 	}
 	s.waitExit(t, 15*time.Second)
-	// The download it waited for completed.
-	st, _ := os.ReadFile(statePath(filepath.Dir(s.cfgPath)))
-	if !strings.Contains(string(st), `"status": "done"`) {
-		t.Errorf("state after restart: %s", st)
+	// The download it waited for completed, and the history says so.
+	v := download.NewManager(nil, "")
+	v.SetStatePath(statePath(filepath.Dir(s.cfgPath)))
+	v.SetReadOnly()
+	items, err := v.LoadPersisted()
+	if err != nil || len(items) != 1 || items[0].Status != download.StatusDone {
+		t.Errorf("history after restart: %+v %v", items, err)
 	}
 }
 

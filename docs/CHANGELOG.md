@@ -10,6 +10,117 @@ is kept for changes that break existing setups.
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-12-05
+
+### Added
+- Homebrew: `brew install ButterFuture/tap/goquark` on macOS and Linux.
+  Each release updates the formula in the ButterFuture/homebrew-tap tap
+- macOS launcher, optional: `GoQuark.app` in `~/Applications` runs
+  `goquark tui` in Terminal from Finder, Launchpad or the Dock, with the
+  GoQuark icon. `goquark app install`, `goquark app status` and
+  `goquark app remove` manage it. The one-line install asks whether to add
+  it (default no; `--app` adds it without asking, `--no-app` skips the
+  question, `--app-only` adds just the launcher), and if nothing was
+  answered there, the TUI asks once on its first start. The answer is kept
+  as `launcher_prompt` in `config.json`. Later, `a` on the TUI's `i` info
+  page adds it, and once added, `x` there removes it after asking. The launcher starts the installed binary rather than
+  holding a copy — a Homebrew install through `<prefix>/bin`, which
+  survives upgrades — and it is made locally, so Gatekeeper does not stop
+  it
+- A Homebrew install updates through Homebrew: `goquark update`, the TUI's
+  update and the MCP tool `goquark_update` run `brew upgrade goquark`
+  instead of replacing the binary, and update checks report
+  `installed_via: homebrew`
+
+### Changed
+- The TUI's 个人信息 page is now called 信息
+- The download history moves from `downloads.json` to a SQLite database,
+  `downloads.db`, in the config directory. A folder download of thousands of
+  files used to rewrite the whole history for every file queued or finished;
+  now only the changed rows are written, and a burst of changes is saved at
+  once. The first start imports `downloads.json` and keeps it as
+  `downloads.json.migrated`. A history that cannot be read — a hand-edited or
+  damaged file — is kept aside (`*.corrupt…`) and a new one started, instead
+  of being overwritten with an empty list
+- API requests, both QR login methods and CDN downloads now use the same
+  PC session User-Agent. The API used a different Electron version and CDN
+  requests went out with Go's default User-Agent. API requests also carry
+  the PC client version, a device GUID saved alongside the existing profile,
+  and the renderer's language and fetch headers. Updating an old profile
+  adds the GUID once; renaming the device or logging out keeps it
+- HTTPS requests use uTLS's Chrome 112 handshake for the API, login and
+  downloads. A connection that negotiates HTTP/2 goes to an HTTP/2 transport;
+  servers that only speak HTTP/1.1 fall back to that protocol. Environment
+  proxies still apply. HTTP/2 settings and framing remain Go's, so this does
+  not reproduce the Chromium network stack in full
+- `concurrency` in `config.json` sets how many parts of one file download
+  at once, 1–12, for any account. Left out (or 0), it follows the
+  membership: 4 for an ordinary account, 12 for a member, checked once per
+  session and 4 if the membership cannot be read. Downloads share at most
+  12 CDN requests either way. The MCP tool `goquark_download_settings`
+  reads and changes it. A config saved by 1.2.0 or earlier holds the old
+  default, 12, which now reads as "by membership"; set it again to keep 12
+- New local device GUIDs use UUID v4. Existing GUIDs and machine ids are
+  kept, including when an old profile is missing other fields. An official
+  business identity, if supplied as `device.wsguid`, takes priority over
+  the local GUID for the API's `ut`; the encrypted login id stays separate
+
+### Fixed
+- TUI dialogs stay on the page they belong to. A login error was drawn over
+  the file list, and checking for updates with `u` on the info page (the
+  result, the update prompt, the progress dialog and its outcome), as well as
+  errors arriving while the download center was open, sent you back to the
+  file list when closed. They now draw over, and return to, the page you
+  were on. A message that arrives while another dialog is open — a download
+  or loading error, an update check result, the startup update prompt, the
+  question about resuming downloads — now waits its turn instead of
+  replacing that dialog (the resume question used to be dropped); the same
+  message arriving twice is shown once. Answering a dialog still goes
+  straight to its next step, and the update progress dialog still turns
+  into its result at once
+- The update check no longer fails with GitHub's "API rate limit exceeded"
+  (403). `goquark version`, the TUI start and the MCP status reuse a check
+  made within the last hour; `goquark update`, the TUI's "check for
+  updates" and the MCP update tools always ask, but an unchanged release
+  no longer uses up the hourly allowance. When GitHub still refuses, the
+  latest release, its files and notes are read from github.com instead,
+  and self-update works as before, checksum included
+- `goquark login` loads account information after a successful login,
+  as the PC client does when it opens the drive. If that lookup fails,
+  the login still counts and the error is printed
+- `goquark login --nickname` rejects a name that is not in the
+  "model user" form (for example a User-Agent string), instead of saving it
+- The download service and the MCP login tool no longer ignore a failure to
+  set up the device identity; the service logs it and the MCP tool returns it
+- Empty per-request parameters no longer erase the API's common defaults;
+  nonempty overrides and repeated query values are kept
+- Cookie rotation and cookie reads now share a lock. Parallel API responses
+  could write the cookie map while another request read it; a response's
+  changes are now merged and saved together
+- A long custom device name keeps both its model and username, each cut
+  separately. A valid username containing `的` is no longer mistaken for
+  an old computer name and repaired again at the next start
+- Files below 8 MiB now use a single stream with byte-range resume; files
+  from 8 MiB use parts. Before, files over 4 MiB used parts and smaller
+  files started over on resume. If a server ignores a resume range, the
+  file starts over instead of having the whole response appended to it.
+  A 4–8 MiB file already being downloaded in parts keeps its part map, so
+  its full-size, partly empty destination is not mistaken for a finished file
+
+### Security
+- CLI and MCP device displays omit `login_ut` and `wsguid`. They are values
+  supplied by a security component; showing the device profile no longer
+  returns them along with the ordinary local identifiers
+
+### Notes
+- Quark's encrypted login device id is still supplied by its security
+  component, which GoQuark does not implement. `device.login_ut`, if set
+  to such a value, is forwarded by both login methods; WeChat carries it
+  on the login page, authorize request and redirect URI. Without one, app
+  login uses the stable GUID fallback and WeChat omits the encrypted id.
+  The remaining differences are recorded in
+  [PC client compatibility](CLIENT_COMPATIBILITY.md)
+
 ## [1.2.0] — 2026-10-28
 
 ### Added

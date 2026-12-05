@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -129,10 +130,10 @@ type Manager struct {
 	// OnReloadSession, if set, rebinds the client from the saved login.
 	OnReloadSession func()
 
-	readOnly bool          // never write the state file (a viewer of it)
-	stateSeq atomic.Uint64 // order of state snapshots
-	saveMu   sync.Mutex    // serializes state writes
-	savedSeq uint64        // newest snapshot on disk, under saveMu
+	readOnly    bool        // never write the history (a viewer of it)
+	store       Store       // the history on disk, opened on first use
+	saveMu      sync.Mutex  // one Store.Save at a time
+	savePending atomic.Bool // a coalesced save is scheduled
 	// fetch fetches one file; nil means File. Tests swap in a stand-in so the
 	// queue, pause and resume logic runs without the network.
 	fetch func(ctx context.Context, c *client.Client, dlURL, dest string, opt Options) error
@@ -165,9 +166,28 @@ func NewManager(c *client.Client, destDir string) *Manager {
 func defaultStatePath() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(".", ".goquark-downloads.json")
+		return filepath.Join(".", ".goquark-downloads.db")
 	}
-	return filepath.Join(home, ".config", "goquark", "downloads.json")
+	return filepath.Join(home, ".config", "goquark", "downloads.db")
+}
+
+// storeLocked returns the history store, opening it on first use.
+func (m *Manager) storeLocked() Store {
+	if m.store == nil && m.statePath != "" {
+		m.store = openStore(m.statePath, m.readOnly)
+	}
+	return m.store
+}
+
+// CloseStore flushes pending saves and closes the history store.
+func (m *Manager) CloseStore() {
+	m.WaitSaves()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.store != nil {
+		_ = m.store.Close()
+		m.store = nil
+	}
 }
 
 // ensureLoaded reads history from disk once per process.
@@ -224,13 +244,24 @@ func (m *Manager) SetReadOnly() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.readOnly = true
+	m.resetStoreLocked()
 }
 
+// SetStatePath points the history at p: a *.json file, or a SQLite database
+// for any other name (downloads.db).
 func (m *Manager) SetStatePath(p string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p != "" {
+	if p != "" && p != m.statePath {
 		m.statePath = p
+		m.resetStoreLocked()
+	}
+}
+
+func (m *Manager) resetStoreLocked() {
+	if m.store != nil {
+		_ = m.store.Close()
+		m.store = nil
 	}
 }
 
@@ -924,30 +955,28 @@ func (m *Manager) ClearFinished() int {
 func (m *Manager) LoadPersisted() ([]PersistTask, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	path := m.statePath
-	b, err := os.ReadFile(path)
+	st := m.storeLocked()
+	if st == nil {
+		return nil, nil
+	}
+	items, err := st.Load()
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	var items []PersistTask
-	if err := json.Unmarshal(b, &items); err != nil {
-		return nil, err
+	type key struct{ dest, name, fid string }
+	haveID := make(map[string]bool, len(m.tasks))
+	have := make(map[key]bool, len(m.tasks))
+	for _, t := range m.tasks {
+		haveID[t.ID] = true
+		have[key{t.Dest, t.Name, t.FID}] = true
 	}
 	for _, it := range items {
 		// skip if already present
-		exists := false
-		for _, t := range m.tasks {
-			if t.ID == it.ID || (t.Dest == it.Dest && t.Name == it.Name && t.FID == it.FID) {
-				exists = true
-				break
-			}
-		}
-		if exists {
+		if haveID[it.ID] || have[key{it.Dest, it.Name, it.FID}] {
 			continue
 		}
+		haveID[it.ID] = true
+		have[key{it.Dest, it.Name, it.FID}] = true
 		st := it.Status
 		if st == "" {
 			st = StatusPaused
@@ -1252,85 +1281,60 @@ func HasPersistedIncomplete() (int, error) {
 	return n, nil
 }
 
+// saveDelay coalesces the saves of a burst — a folder of thousands of files
+// queueing or finishing — into one write of what changed.
+var saveDelay = 300 * time.Millisecond
+
+// saveLocked schedules a save of the history; callers hold m.mu, so the
+// snapshot and the disk I/O happen later, off the lock.
 func (m *Manager) saveLocked() error {
-	path := m.statePath
-	if path == "" || m.readOnly {
-		return nil
-	}
-	b, err := m.marshalStateLocked()
-	if err != nil {
-		return err
-	}
-	seq := m.stateSeq.Add(1)
-	// CRITICAL: never block UI/list under this lock with disk I/O.
-	// Callers hold m.mu; write async.
-	m.saves.Add(1)
-	go func(p string, data []byte) {
-		defer m.saves.Done()
-		m.writeState(p, seq, data)
-	}(path, b)
+	m.scheduleSave()
 	return nil
 }
 
-// saveAsync snapshots under RLock and writes off the hot path.
-func (m *Manager) saveAsync() {
-	m.mu.RLock()
-	path := m.statePath
-	if path == "" || m.readOnly {
-		m.mu.RUnlock()
-		return
+// saveAsync is saveLocked for callers that do not hold m.mu.
+func (m *Manager) saveAsync() { m.scheduleSave() }
+
+func (m *Manager) scheduleSave() {
+	if !m.savePending.CompareAndSwap(false, true) {
+		return // the scheduled save will see this change too
 	}
-	b, err := m.marshalStateLocked()
-	seq := m.stateSeq.Add(1)
-	m.mu.RUnlock()
-	if err != nil {
-		return
-	}
-	m.writeState(path, seq, b)
+	m.saves.Add(1)
+	go func() {
+		defer m.saves.Done()
+		time.Sleep(saveDelay)
+		// Cleared before the snapshot: a change after this point schedules
+		// the next save rather than being lost.
+		m.savePending.Store(false)
+		m.flush()
+	}()
 }
 
-// writeState puts snapshot seq on disk unless a newer one already is, and
-// replaces the file in one rename, so a reader never sees half of it and a
-// slow older save cannot overwrite a newer one.
-func (m *Manager) writeState(path string, seq uint64, data []byte) {
+// flush writes the current history now.
+func (m *Manager) flush() {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
-	if seq <= m.savedSeq {
+	m.mu.Lock()
+	if m.readOnly {
+		m.mu.Unlock()
 		return
 	}
-	if err := writeFileAtomic(path, data); err == nil {
-		m.savedSeq = seq
+	st := m.storeLocked()
+	var items []PersistTask
+	if st != nil {
+		items = m.snapshotLocked()
+	}
+	m.mu.Unlock()
+	if st == nil {
+		return
+	}
+	if err := st.Save(items); err != nil {
+		log.Printf("download history: save: %v", err)
 	}
 }
 
-func writeFileAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	_, werr := f.Write(data)
-	cerr := f.Close()
-	if werr == nil {
-		werr = cerr
-	}
-	if werr == nil {
-		werr = os.Chmod(tmp, 0o600)
-	}
-	if werr == nil {
-		werr = os.Rename(tmp, path)
-	}
-	if werr != nil {
-		_ = os.Remove(tmp)
-	}
-	return werr
-}
-
-func (m *Manager) marshalStateLocked() ([]byte, error) {
+// snapshotLocked is the history as it should be on disk.
+func (m *Manager) snapshotLocked() []PersistTask {
 	var active, finished []PersistTask
 	for _, t := range m.tasks {
 		// skip pure empty errors that never started
@@ -1370,7 +1374,7 @@ func (m *Manager) marshalStateLocked() ([]byte, error) {
 	items := make([]PersistTask, 0, len(active)+len(finished))
 	items = append(items, active...)
 	items = append(items, finished...)
-	return json.MarshalIndent(items, "", "  ")
+	return items
 }
 
 // historyGroup names the download a task belongs to: the top folder of a

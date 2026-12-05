@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,12 +15,15 @@ import (
 
 // Device holds persistent device profile. Generated once, never regenerated.
 type Device struct {
-	MachineID  string `json:"machine_id"`  // OpenUTDID-style 24-char id
-	DeviceName string `json:"device_name"` // e.g. 陈的MacBook Air
-	Model      string `json:"model"`       // e.g. MacBookAir10,1
-	OSVersion  string `json:"os_version"`  // e.g. 14.5
-	Arch       string `json:"arch"`        // arm64 / x86_64
-	Platform   string `json:"platform"`    // always darwin for Mac client sim
+	MachineID  string `json:"machine_id"`         // local 24-char id, not an official UTDID
+	UCGUID     string `json:"uc_guid,omitempty"`  // local UUID v4 for new identities; legacy values kept
+	WSGUID     string `json:"wsguid,omitempty"`   // optional encrypted local GUID (QUARK_WSGUID), sent as guid
+	LoginUT    string `json:"login_ut,omitempty"` // optional encrypted UTDID, used by business and UOP requests
+	DeviceName string `json:"device_name"`        // e.g. MacBook Air chen
+	Model      string `json:"model"`              // e.g. MacBookAir10,1
+	OSVersion  string `json:"os_version"`         // e.g. 14.5
+	Arch       string `json:"arch"`               // arm64 / x86_64
+	Platform   string `json:"platform"`           // always darwin for Mac client sim
 	CreatedAt  string `json:"created_at"`
 }
 
@@ -36,9 +40,12 @@ type Session struct {
 type Config struct {
 	Device  Device  `json:"device"`
 	Session Session `json:"session"`
-	// Download defaults (VIP-like official fallback)
-	PartSize    int `json:"part_size"`    // bytes, default 4MiB
-	Concurrency int `json:"concurrency"` // default 12
+	// Download defaults.
+	PartSize int `json:"part_size"` // bytes, default 4MiB
+	// Concurrency is how many parts of one file download at once, 1-12, for
+	// any account. 0 (or absent) follows the membership: 4 for an ordinary
+	// account, 12 for a member.
+	Concurrency int `json:"concurrency,omitempty"`
 	// MaxDownloads is how many files download at once; the rest queue.
 	// 0 → 3, at most 10.
 	MaxDownloads int `json:"max_downloads,omitempty"`
@@ -55,8 +62,28 @@ type Config struct {
 	// Empty → ask on quit.
 	TUIQuitDownloads string `json:"tui_quit_downloads,omitempty"`
 
+	// LauncherPrompt records the answer to "add GoQuark.app?" (macOS), so
+	// neither install.sh nor the TUI asks again: "added" or "declined".
+	// Empty → not asked yet.
+	LauncherPrompt string `json:"launcher_prompt,omitempty"`
+
+	// ConfigVersion marks migrations already applied to this file.
+	ConfigVersion int `json:"config_version,omitempty"`
+
 	mu   sync.Mutex `json:"-"`
 	path string     `json:"-"`
+}
+
+// CurrentConfigVersion: 2 = concurrency 0 means "by membership".
+const CurrentConfigVersion = 2
+
+// MaxConcurrency is the most parts of one file downloaded at once.
+const MaxConcurrency = 12
+
+// ClampConcurrency keeps a configured value within 0 (by membership) and
+// MaxConcurrency.
+func ClampConcurrency(n int) int {
+	return max(0, min(n, MaxConcurrency))
 }
 
 func DefaultPath() string {
@@ -131,9 +158,9 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			c := &Config{
-				PartSize:    4 << 20,
-				Concurrency: 12,
-				path:        path,
+				PartSize:      4 << 20,
+				ConfigVersion: CurrentConfigVersion,
+				path:          path,
 			}
 			return c, nil
 		}
@@ -147,9 +174,15 @@ func Load(path string) (*Config, error) {
 	if c.PartSize <= 0 {
 		c.PartSize = 4 << 20
 	}
-	if c.Concurrency <= 0 {
-		c.Concurrency = 12
+	if c.ConfigVersion < 2 {
+		// Up to 1.2.0 every saved config carried the old default, 12, which
+		// was then a cap rather than a choice. Read it as "by membership".
+		if c.Concurrency == 12 {
+			c.Concurrency = 0
+		}
+		c.ConfigVersion = CurrentConfigVersion
 	}
+	c.Concurrency = ClampConcurrency(c.Concurrency)
 	if c.Session.Cookies == nil {
 		c.Session.Cookies = map[string]string{}
 	}
@@ -161,6 +194,36 @@ func (c *Config) Path() string { return c.path }
 func (c *Config) Save() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.saveLocked()
+}
+
+// UpdateDevice persists one complete profile or restores it on failure. Device
+// identity and cookie rotation use the same lock and config file.
+func (c *Config) UpdateDevice(update func(*Device) error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	before := c.Device
+	if err := update(&c.Device); err != nil {
+		c.Device = before
+		return err
+	}
+	if c.Device == before {
+		return nil
+	}
+	if err := c.saveLocked(); err != nil {
+		c.Device = before
+		return err
+	}
+	return nil
+}
+
+func (c *Config) DeviceSnapshot() Device {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Device
+}
+
+func (c *Config) saveLocked() error {
 	if c.path == "" {
 		c.path = DefaultPath()
 	}
@@ -183,6 +246,8 @@ func (c *Config) HasDevice() bool {
 }
 
 func (c *Config) CookieHeader() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if len(c.Session.Cookies) == 0 {
 		return ""
 	}
@@ -211,9 +276,9 @@ func (c *Config) SetSession(cookies map[string]string, st string, user json.RawM
 		cookies = map[string]string{}
 	}
 	c.Session = Session{
-		Cookies:       cookies,
+		Cookies:       maps.Clone(cookies),
 		ServiceTicket: st,
-		UserInfo:      user,
+		UserInfo:      append(json.RawMessage(nil), user...),
 		LoginWay:      way,
 		LoggedInAt:    time.Now().Format(time.RFC3339),
 	}
@@ -239,8 +304,41 @@ func (c *Config) UpsertCookie(name, value string) {
 	c.Session.Cookies[name] = value
 }
 
+// MergeCookies applies one response's cookie rotation and saves the result
+// under the same lock. Parallel API calls and CDN cookie reads share this lock.
+// An empty response value deletes the cookie, matching the previous behavior.
+func (c *Config) MergeCookies(cookies map[string]string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	changed := false
+	for name, value := range cookies {
+		if name == "" {
+			continue
+		}
+		old, exists := c.Session.Cookies[name]
+		if value == "" {
+			if exists {
+				delete(c.Session.Cookies, name)
+				changed = true
+			}
+		} else if !exists || old != value {
+			if c.Session.Cookies == nil {
+				c.Session.Cookies = make(map[string]string)
+			}
+			c.Session.Cookies[name] = value
+			changed = true
+		}
+	}
+	if changed {
+		return c.saveLocked()
+	}
+	return nil
+}
+
 // HasSessionCookie reports whether a known auth cookie is present.
 func (c *Config) HasSessionCookie() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	ck := c.Session.Cookies
 	if len(ck) == 0 {
 		return false

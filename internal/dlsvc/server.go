@@ -114,7 +114,7 @@ func Serve(cfgPath, version string) error {
 	}
 	<-s.done
 	s.mgr.PauseAllWait()
-	s.mgr.WaitSaves()
+	s.mgr.CloseStore()
 	s.logf("download service stopped")
 	return nil
 }
@@ -138,7 +138,10 @@ func bindSession(mgr *download.Manager, cfgPath string, logf func(string, ...any
 		logf("load config: %v", err)
 		return
 	}
-	_ = device.EnsureDevice(cfg, "")
+	if err := device.EnsureDevice(cfg, ""); err != nil {
+		logf("device identity: %v", err)
+		return
+	}
 	c := client.New(cfg)
 	mgr.BindClient(c)
 	// CDN URLs expire: queued and resumed tasks fetch a fresh one by fid.

@@ -48,7 +48,7 @@ func Run(version string) error {
 	// ---- status / identity (agent-friendly) ----
 
 	s.AddTool(mcp.NewTool("goquark_status",
-		mcp.WithDescription("Session/config status without calling Quark APIs. Reports logged_in, config path, version, download_dir, max_downloads, device summary."),
+		mcp.WithDescription("Session/config status without calling Quark APIs. Reports logged_in, config path, version, download_dir, max_downloads, concurrency (0 = by membership), device summary."),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		_, _, maxLive := mgr.LiveCount()
 		out := map[string]any{
@@ -57,6 +57,7 @@ func Run(version string) error {
 			"config_path":   cfg.Path(),
 			"download_dir":  cfg.EffectiveDownloadDir(),
 			"max_downloads": maxLive,
+			"concurrency":   cfg.Concurrency,
 			"device": map[string]string{
 				"device_name": cfg.Device.DeviceName,
 				"model":       cfg.Device.Model,
@@ -100,7 +101,9 @@ func Run(version string) error {
 		// Reload cfg path in case of concurrent CLI login (do not copy Config: contains Mutex)
 		if reloaded, err := config.Load(cfg.Path()); err == nil {
 			cfg = reloaded
-			_ = device.EnsureDevice(cfg, "")
+			if err := device.EnsureDevice(cfg, ""); err != nil {
+				return mcp.NewToolResultError("device identity: " + err.Error()), nil
+			}
 			c = client.New(cfg)
 			mgr.ReloadSession()
 		}
@@ -159,7 +162,7 @@ func Run(version string) error {
 				"value":       sess.QRPngPath,
 			},
 			"how_to_scan": howTo,
-			"next_step":  "Call goquark_login_poll every few seconds until phase is logged_in, expired, or timeout.",
+			"next_step":   "Call goquark_login_poll every few seconds until phase is logged_in, expired, or timeout.",
 		}
 		if includeASCII && sess.QRASCII != "" {
 			out["qr_ascii"] = map[string]any{
@@ -264,7 +267,7 @@ func Run(version string) error {
 		mcp.WithDescription("Show local device profile used for Quark PC-compatible requests (machine_id, name, model). Does not call the network."),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		b, _ := json.MarshalIndent(map[string]any{
-			"device":      cfg.Device,
+			"device":      device.PublicProfile(cfg.Device),
 			"client_info": device.ClientInfoString(cfg.Device),
 			"config":      cfg.Path(),
 		}, "", "  ")
@@ -306,6 +309,29 @@ func Run(version string) error {
 			out["update_error"] = err.Error()
 		}
 		return textJSON(out)
+	})
+
+	s.AddTool(mcp.NewTool("goquark_profile",
+		mcp.WithDescription("Read the signed UC account profile. Requires login and a userInfo.sToken; returns public account fields without credentials."),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		profile, err := api.UCProfile(ctx, c)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return textJSON(profile)
+	})
+
+	s.AddTool(mcp.NewTool("goquark_utoken",
+		mcp.WithDescription("Create a Quark share token from a URL, or parse a share token. Supply share_secret if required by the sharing flow."),
+		mcp.WithString("action", mcp.Required(), mcp.Description("create or parse")),
+		mcp.WithString("content", mcp.Required(), mcp.Description("URL to share, or token text to parse")),
+		mcp.WithString("share_secret", mcp.Description("Optional shareSecret from the sharing flow")),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		result, err := c.Utoken(ctx, argString(req, "action", ""), argString(req, "content", ""), argString(req, "share_secret", ""))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return textJSON(result)
 	})
 
 	// ---- browse ----
@@ -449,14 +475,14 @@ func Run(version string) error {
 		}
 
 		out := map[string]any{
-			"task_id":    taskID,
-			"fid":        fid,
-			"name":       name,
-			"local":      local,
-			"size_api":   size,
-			"enqueued":   true,
-			"wait":       wait,
-			"status":     string(taskStatus),
+			"task_id":  taskID,
+			"fid":      fid,
+			"name":     name,
+			"local":    local,
+			"size_api": size,
+			"enqueued": true,
+			"wait":     wait,
+			"status":   string(taskStatus),
 		}
 		if !wait {
 			return textJSON(out)
@@ -540,7 +566,8 @@ func Run(version string) error {
 	})
 
 	s.AddTool(mcp.NewTool("goquark_download_settings",
-		mcp.WithDescription("Read or change download settings. max_downloads: how many files download at once (the rest queue); with a value (1-10, 0 = default 3) it applies at once to the running queue and, unless persist=false, is saved to config.json so the TUI and CLI use it too. tui_quit: what quitting the TUI does to running downloads — ask (the default: the TUI asks, offering to remember), pause, or background (the download service finishes them); always saved to config.json. Without arguments, reports both and how many files are downloading and queued."),
+		mcp.WithDescription("Read or change download settings. max_downloads: how many files download at once (the rest queue); with a value (1-10, 0 = default 3) it applies at once to the running queue and, unless persist=false, is saved to config.json so the TUI and CLI use it too. tui_quit: what quitting the TUI does to running downloads — ask (the default: the TUI asks, offering to remember), pause, or background (the download service finishes them); always saved to config.json. concurrency: how many parts of one file download at once, 1-12 for any account; 0 = by membership (4 ordinary, 12 member); saved to config.json and used by files that start afterwards. Without arguments, reports all three and how many files are downloading and queued."),
+		mcp.WithNumber("concurrency", mcp.Description("Parts of one file downloaded at once, 1-12; 0 = by membership (4 ordinary, 12 member). Omit to only read it.")),
 		mcp.WithNumber("max_downloads", mcp.Description("Files to download at once, 1-10; 0 restores the default (3). Omit to only read the settings.")),
 		mcp.WithString("tui_quit", mcp.Description("ask | pause | background: what quitting the TUI does to running downloads. Omit to only read it.")),
 		mcp.WithBoolean("persist", mcp.Description("Save to config.json (default true). false changes this MCP session only."), mcp.DefaultBool(true)),
@@ -589,11 +616,35 @@ func Run(version string) error {
 				return mcp.NewToolResultError(fmt.Sprintf("could not save config: %v", err)), nil
 			}
 		}
+		if want := argInt(req, "concurrency", unset); want != unset {
+			if want < 0 || want > config.MaxConcurrency {
+				return mcp.NewToolResultError(fmt.Sprintf("concurrency must be 0-%d (0 = by membership)", config.MaxConcurrency)), nil
+			}
+			fresh, err := config.Load(cfg.Path())
+			if err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("could not read config: %v", err)), nil
+			}
+			fresh.Concurrency = want
+			if err := fresh.Save(); err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("could not save config: %v", err)), nil
+			}
+			cfg.Concurrency = want
+			// The download service reads the config when it rebinds.
+			mgr.ReloadSession()
+		}
 		tuiQuit := "ask"
-		if fresh, err := config.Load(cfg.Path()); err == nil && fresh.TUIQuitDownloads != "" {
-			tuiQuit = fresh.TUIQuitDownloads
+		concurrency := cfg.Concurrency
+		if fresh, err := config.Load(cfg.Path()); err == nil {
+			if fresh.TUIQuitDownloads != "" {
+				tuiQuit = fresh.TUIQuitDownloads
+			}
+			concurrency = fresh.Concurrency
 		}
 		out["tui_quit"] = tuiQuit
+		out["concurrency"] = concurrency
+		if concurrency == 0 {
+			out["concurrency_mode"] = "by membership (4 ordinary, 12 member)"
+		}
 		live, queued, limit := mgr.LiveCount()
 		out["max_downloads"] = limit
 		out["downloading"] = live
@@ -660,9 +711,9 @@ func Run(version string) error {
 			return mcp.NewToolResultError("action must be pause|resume|cancel|clear_done"), nil
 		}
 		return textJSON(map[string]any{
-			"action":  action,
-			"id":      id,
-			"ok":      ok,
+			"action":   action,
+			"id":       id,
+			"ok":       ok,
 			"affected": n,
 		})
 	})
@@ -670,11 +721,11 @@ func Run(version string) error {
 	// ---- update (passive by default) ----
 
 	s.AddTool(mcp.NewTool("goquark_check_update",
-		mcp.WithDescription("Check GitHub Releases for a newer GoQuark version (passive; does not download)."),
+		mcp.WithDescription("Check GitHub Releases for a newer GoQuark version (always asks GitHub, unlike the cached update field in goquark_status; does not download)."),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		res, err := update.Check(cctx, version, update.RepoFromEnv())
+		res, err := update.CheckFresh(cctx, version, update.RepoFromEnv())
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -688,7 +739,7 @@ func Run(version string) error {
 		apply := argBool(req, "apply", false)
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
-		res, err := update.Check(cctx, version, update.RepoFromEnv())
+		res, err := update.CheckFresh(cctx, version, update.RepoFromEnv())
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

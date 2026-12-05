@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.1.0-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.3.0-blue">
   <img alt="go" src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go">
   <img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey">
@@ -96,9 +96,17 @@ curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/i
 Default path: `~/.local/bin/goquark` (or `/usr/local/bin` if writable). Options:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.1.0
+curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.3.0
 curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --dir ~/.local/bin
 ```
+
+**Or with Homebrew** (macOS / Linux):
+
+```bash
+brew install ButterFuture/tap/goquark
+```
+
+Upgrade with `brew upgrade goquark`; `goquark update` and the TUI's update use it for you.
 
 **Or download a Release asset manually:**
 
@@ -108,8 +116,8 @@ curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/i
 4. `chmod +x` and place it on your `PATH` as `goquark`
 
 ```bash
-chmod +x goquark_1.1.0_linux_amd64
-sudo mv goquark_1.1.0_linux_amd64 /usr/local/bin/goquark
+chmod +x goquark_1.3.0_linux_amd64
+sudo mv goquark_1.3.0_linux_amd64 /usr/local/bin/goquark
 ```
 
 After install, **start with the TUI**:
@@ -118,7 +126,15 @@ After install, **start with the TUI**:
 goquark tui
 ```
 
-Upgrade: re-run the install script, or `goquark update --yes`.
+Upgrade: re-run the install script, or `goquark update --yes`. For a Homebrew install, `goquark update` and the TUI's update run `brew upgrade goquark` instead.
+
+**macOS launcher (optional):** `GoQuark.app` in `~/Applications` opens the TUI in Terminal from Finder, Launchpad or the Dock.
+
+- The one-line install asks whether to add it (default no); `--app` adds it without asking, `--no-app` skips the question.
+- If the install did not ask, the TUI asks once on its first start; later, press `a` on the TUI's `i` info page to add it, or `x` there to remove it.
+- From the command line: `goquark app install` adds it, `goquark app status` shows it, `goquark app remove` removes it.
+
+The launcher only starts the installed `goquark` and does not contain it, so updates need no new launcher; it is made on your Mac, so macOS does not block it.
 
 <details>
 <summary>Build from source (optional, needs Go)</summary>
@@ -164,6 +180,11 @@ goquark version
 | Override | `GOQUARK_CONFIG` or `-config` |
 | Default download dir | `~/Downloads/GoQuark` (`download_dir` / `GOQUARK_DOWNLOAD_DIR`) |
 | Files downloading at once | 3 by default, the rest queue; `max_downloads` in the config sets 1–10, MCP can change it too |
+| Part workers per file | `concurrency` in the config file, 1–12, applies to any account; left out, it is 4 for ordinary accounts and 12 for members. Downloads share a cap of 12 CDN requests; MCP can change it too |
+
+New downloads use parts from 8 MiB; smaller files use one stream with resume. Existing multipart tasks keep their part maps. See [PC client compatibility](docs/CLIENT_COMPATIBILITY.md) for device identity and the remaining differences.
+
+New device names use the host's model name (macOS) or manufacturer (Windows) and actual username; valid saved names stay unchanged. New local GUIDs use UUID v4, while existing identifiers and sessions are kept. An external security component's business identity can be supplied as `device.wsguid`, and its encrypted login identity as `device.login_ut`. These have separate scopes and are omitted from device displays.
 
 Session cookies stay **local only**. Never commit or share a config that contains cookies.
 
@@ -186,7 +207,7 @@ Session cookies stay **local only**. Never commit or share a config that contain
 Files and folders can be picked together. The selected folder's own name, every subdirectory and the empty ones are kept, so picking `docs` saves to `<download dir>/docs/sub/file`.
 In the download center a downloaded folder takes one row with the progress of the whole folder; Enter or a double-click opens it level by level. Every level lists folders above files, each ordered downloading → failed → queued → paused → finished; a row whose status changes shows it in place and moves about 4 seconds later, and a paused row stays put. Folders downloaded with 1.0.6 that are still in the history are grouped too after the update. How many files download at once is `max_downloads` above; per-file chunk concurrency (`concurrency`) is a separate setting. The CLI and MCP download entry points take files only.
 
-Downloads are run by a background download service: the TUI, MCP and `goquark download` share one queue and one history, so running them at once no longer makes them overwrite each other. The service starts with the first download and exits when nothing is downloading and no GoQuark process is connected. After an update, running downloads carry on and the service switches to the new version once they finish. It logs to `download-service.log` in the config directory; `GOQUARK_DOWNLOAD_SERVICE=off` makes each process download on its own.
+Downloads are run by a background download service: the TUI, MCP and `goquark download` share one queue and one history, so running them at once no longer makes them overwrite each other. The service starts with the first download and exits when nothing is downloading and no GoQuark process is connected. After an update, running downloads carry on and the service switches to the new version once they finish. The download history is a SQLite database, `downloads.db`, in the config directory (an earlier `downloads.json` is imported on first start), and the service logs to `download-service.log` there; `GOQUARK_DOWNLOAD_SERVICE=off` makes each process download on its own.
 
 The first time you quit the TUI with downloads running, it asks whether to pause them or let them finish in the background, with “don't ask again” ticked by default. The choice is kept as `tui_quit_downloads` (`pause` / `background`) in `config.json`; remove it, or set `tui_quit: "ask"` with the MCP tool `goquark_download_settings`, to be asked again.
 
@@ -257,7 +278,7 @@ stdio server: host runs `goquark mcp` (**absolute path** required).
 
 | Item | Detail |
 |------|--------|
-| Source of truth | Root [`VERSION`](VERSION) (currently **1.1.0**) |
+| Source of truth | Root [`VERSION`](VERSION) (currently **1.3.0**) |
 | Build inject | `scripts/build.sh` / CI via `-ldflags` |
 | Local `go run` | Shows `dev` if not injected |
 
@@ -269,7 +290,7 @@ goquark version
 
 Version numbers follow semver: a release with only fixes raises the last number (1.1.0 → 1.1.1), one that adds or changes features raises the middle one (1.1.x → 1.2.0), and the first is kept for breaking changes. Up to 1.0.6 every release raised the last number; 1.1.0 is where the rule starts.
 
-Release flow: ship features → bump `VERSION` → tag `v1.1.0` → CI / Release.
+Release flow: ship features → bump `VERSION` → tag `v1.3.0` → CI / Release.
 
 ---
 

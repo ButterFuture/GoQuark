@@ -74,6 +74,7 @@ func (m model) chooseQuit(pref string) (tea.Model, tea.Cmd) {
 		_ = m.cfg.Save()
 	}
 	if pref == quitBackground {
+		m = m.dropQueued()
 		m.stopScan()
 		return m, tea.Quit
 	}

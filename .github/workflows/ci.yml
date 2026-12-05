@@ -153,3 +153,34 @@ jobs:
           draft: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Point the Homebrew formula in ButterFuture/homebrew-tap at this
+      # release, so `brew upgrade goquark` sees it. TAP_DEPLOY_KEY is a deploy
+      # key of the tap with write access; without it the step is skipped.
+      - name: Update Homebrew tap
+        if: github.repository == 'ButterFuture/GoQuark'
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          if [ -z "$TAP_DEPLOY_KEY" ]; then
+            echo "TAP_DEPLOY_KEY is not set — skipping the Homebrew tap"
+            exit 0
+          fi
+          VERSION="$(tr -d '[:space:]' < VERSION | sed 's/^v//')"
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$TAP_DEPLOY_KEY" > ~/.ssh/tap_key
+          chmod 600 ~/.ssh/tap_key
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/tap_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 git@github.com:ButterFuture/homebrew-tap.git tap
+          mkdir -p tap/Formula
+          ./scripts/homebrew-formula.sh "$VERSION" artifacts/SHA256SUMS > tap/Formula/goquark.rb
+          cd tap
+          git config user.name ButterFuture
+          git config user.email ButterFuture@proton.me
+          git add Formula/goquark.rb
+          if git diff --cached --quiet; then
+            echo "formula already at $VERSION"
+            exit 0
+          fi
+          git commit -m "goquark $VERSION"
+          git push origin HEAD

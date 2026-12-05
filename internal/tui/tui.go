@@ -155,6 +155,9 @@ type model struct {
 	// item / outside / Esc. Ignore the matching right-button release.
 	menuIgnoreRightRelease bool
 
+	// asynchronous dialogs waiting for the one on screen (see dialogq.go)
+	modalQ []pendingDialog
+
 	// centered modal
 	modalTitle string
 	modalBody  string
@@ -221,6 +224,11 @@ type model struct {
 	// version / update
 	appVersion         string
 	pendingUpdateCheck bool // auto-check after first paint
+	// brewSince is when a `brew upgrade` started; the progress dialog shows
+	// how long it has been running, since brew's index refresh can be slow.
+	brewSince time.Time
+	// pendingLauncherAsk: ask once about the macOS launcher after first paint.
+	pendingLauncherAsk bool
 	updateManual       bool // true if user pressed U
 	updateRes          *update.Result
 	// quitting with active downloads
@@ -396,6 +404,7 @@ func Run(cfg *config.Config, opts Options) error {
 			m.pendingResumeAsk = n
 		}
 		// TUI proactive update check (unless user disabled auto-check)
+		m.pendingLauncherAsk = true
 		if !cfg.DisableUpdateAutoCheck {
 			m.pendingUpdateCheck = true
 		}
@@ -420,6 +429,9 @@ func (m model) Init() tea.Cmd {
 	if m.pendingUpdateCheck {
 		cmds = append(cmds, m.cmdCheckUpdate(false))
 	}
+	if m.pendingLauncherAsk {
+		cmds = append(cmds, m.launcherAskCmd())
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -428,7 +440,11 @@ func (m model) cmdCheckUpdate(manual bool) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		res, err := update.Check(ctx, ver, update.RepoFromEnv())
+		check := update.Check
+		if manual {
+			check = update.CheckFresh
+		}
+		res, err := check(ctx, ver, update.RepoFromEnv())
 		return updateCheckMsg{res: res, err: err, manual: manual}
 	}
 }
@@ -541,6 +557,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if _, tick := msg.(dlTickMsg); tick {
 			nm.settleDownloads()
 		}
+		if k, ok := msg.(tea.KeyMsg); ok && k.String() == "ctrl+c" {
+			nm = nm.dropQueued()
+		}
+		// a dialog that waited for the screen opens once it is back on a page
+		nm = nm.nextQueued()
 		next = nm
 	}
 	return next, cmd
@@ -567,6 +588,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
+		if !m.brewSince.IsZero() && m.mode == modeModal && m.modalKind == "progress" {
+			m.modalBody = m.brewProgressText()
+		}
 		// keep spinner alive while quitting so "正在退出" animates
 		if m.quitting {
 			m.modalBody = m.spinner.View() + " 正在安全暂停下载，请稍候…\n（等待当前分块写完，界面不会卡住）"
@@ -601,7 +625,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if err != nil {
-				return m.showModal("登录失败", err.Error(), "error", modeLogin), nil
+				return m.showAsync(pendingDialog{title: "登录失败", body: err.Error(), kind: "error"}), nil
 			}
 			m.mode = modeBrowse
 			m.client = client.New(m.cfg)
@@ -613,7 +637,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.stack = []navFrame{{fid: "0", path: "/", name: "根目录"}}
 			m.selected = map[int]bool{}
 			m.loginQRArt = ""
-			return m, m.loadCurrent()
+			return m, tea.Batch(m.loadCurrent(), m.launcherAskCmd())
 		case qr := <-msg.qrCh:
 			m.loginQRURL = qr.url
 			m.loginQRArt = qr.ascii
@@ -666,9 +690,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loginQRArt = ""
 				m.loginStatus = "登录已失效，请重新扫码"
 				m.loginBusy = false
+				m = m.dropQueued()
 				return m.showModal("需要重新登录", "会话已失效（31001/403）。夸克 PC 没有 refresh_token，请扫码重新登录。\n\n"+msg.err.Error(), "error", modeLogin), m.startLogin()
 			}
-			return m.showModal("加载失败", msg.err.Error(), "error", modeBrowse), nil
+			return m.showAsync(pendingDialog{title: "加载失败", body: msg.err.Error(), kind: "error"}), nil
 		}
 		m.rows = buildRows(m.stack, msg.entries, msg.path)
 		m.cursor = 0
@@ -689,14 +714,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.dlMgr.ReloadSession()
 				}
 				m.loginStatus = "登录已失效，请重新扫码"
+				m = m.dropQueued()
 				return m.showModal("需要重新登录", msg.err.Error(), "error", modeLogin), m.startLogin()
 			}
-			// stay in downloads center if open
-			back := modeBrowse
-			if m.mode == modeDownloads {
-				back = modeDownloads
-			}
-			return m.showModal("下载失败", msg.err.Error(), "error", back), nil
+			return m.showAsync(pendingDialog{title: "下载失败", body: msg.err.Error(), kind: "error"}), nil
 		}
 		m.dlMsg = fmt.Sprintf("已保存 %d 个文件 → %s", msg.n, msg.path)
 		m.status = "下载完成"
@@ -734,9 +755,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.dlMgr != nil {
 					m.dlMgr.ReloadSession()
 				}
+				m = m.dropQueued()
 				return m.showModal("需要重新登录", msg.err.Error(), "error", modeLogin), m.startLogin()
 			}
-			return m.showModal("下载失败", msg.err.Error(), "error", modeBrowse), nil
+			return m.showAsync(pendingDialog{title: "下载失败", body: msg.err.Error(), kind: "error"}), nil
 		}
 		if m.dlMgr == nil {
 			m.dlMgr = dlsvc.Open(m.cfg.Path())
@@ -750,7 +772,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, j := range msg.jobs {
 			if j.replace {
 				if m.dlMgr.BusyAtDest(j.dest) != nil {
-					return m.showModal("下载失败", "目标路径已有下载任务："+j.dest, "error", modeDownloads), nil
+					// shown in the download center, where the enqueue lands
+					if m.mode != modeModal {
+						m.mode = modeDownloads
+					}
+					return m.showAsync(pendingDialog{title: "下载失败", body: "目标路径已有下载任务：" + j.dest, kind: "error"}), nil
 				}
 				_ = os.Remove(j.dest)
 				_ = os.Remove(j.dest + ".gqparts")
@@ -759,7 +785,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				Name: j.name, URL: j.url, Dest: j.dest, FID: j.fid, Size: j.size,
 			})
 			if err != nil {
-				return m.showModal("下载失败", err.Error(), "error", modeBrowse), nil
+				return m.showAsync(pendingDialog{title: "下载失败", body: err.Error(), kind: "error"}), nil
 			}
 			if id != "" {
 				lastID = id
@@ -793,25 +819,26 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case launcherAskMsg:
+		return m.handleLauncherAsk()
+
 	case resumeAskMsg:
 		if msg.n <= 0 {
 			return m, nil
 		}
-		// don't steal focus if another modal is up
-		if m.mode == modeModal {
-			return m, nil
-		}
-		return m.showConfirm(
-			"恢复下载",
-			fmt.Sprintf("检测到 %d 个因上次退出而暂停的下载任务。\n是否继续下载？\n（手动暂停的任务不会自动提示）", msg.n),
-			"resume_downloads",
-		), nil
+		// waits behind a dialog that is up rather than replacing it
+		return m.showAsync(pendingDialog{
+			title:  "恢复下载",
+			body:   fmt.Sprintf("检测到 %d 个因上次退出而暂停的下载任务。\n是否继续下载？\n（手动暂停的任务不会自动提示）", msg.n),
+			kind:   "confirm",
+			action: "resume_downloads",
+		}), nil
 
 	case updateCheckMsg:
 		m.pendingUpdateCheck = false
 		if msg.err != nil {
 			if msg.manual {
-				return m.showModal("检查更新失败", msg.err.Error(), "error", modeBrowse), nil
+				return m.showAsync(pendingDialog{title: "检查更新失败", body: msg.err.Error(), kind: "error"}), nil
 			}
 			// silent on auto-check network failures
 			m.status = "检查更新失败（可按 u 重试）"
@@ -824,17 +851,23 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if res != nil && res.Current != "" {
 					cur = res.Current
 				}
-				return m.showModal("已是最新", "当前版本 "+cur+"，无需更新。", "info", modeBrowse), nil
+				return m.showAsync(pendingDialog{title: "已是最新", body: "当前版本 " + cur + "，无需更新。", kind: "info"}), nil
 			}
 			return m, nil
+		}
+		// A startup check does not interrupt an open menu or the login
+		// screen; it asks again shortly. Behind a dialog it queues.
+		if !msg.manual && (m.mode == modeMenu || m.mode == modeLogin) {
+			return m, tea.Tick(3*time.Second, func(time.Time) tea.Msg { return msg })
 		}
 		m.updateRes = res
 		m.updateManual = msg.manual
 		m.notesExpanded = false
-		return m.showConfirm("发现新版本", m.updateConfirmBody(), "update_available"), nil
+		return m.showAsync(pendingDialog{title: "发现新版本", body: m.updateConfirmBody(), kind: "confirm", action: "update_available"}), nil
 
 	case updateApplyMsg:
 		m.loading = false
+		m.brewSince = time.Time{}
 		if m.updateCancel != nil {
 			m.updateCancel()
 			m.updateCancel = nil
@@ -844,19 +877,19 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Nothing is installed until the download has been verified,
 				// so backing out during it leaves the binary untouched.
 				return m.showModal("已取消更新",
-					"下载已中止，当前版本没有任何改动。", "info", modeBrowse), nil
+					"下载已中止，当前版本没有任何改动。", "info", m.page()), nil
 			}
 			if errors.Is(msg.err, context.DeadlineExceeded) {
 				return m.showModal("更新超时",
-					"下载超时已中止，当前版本没有任何改动。", "error", modeBrowse), nil
+					"下载超时已中止，当前版本没有任何改动。", "error", m.page()), nil
 			}
 			if errors.Is(msg.err, update.ErrUpdateInProgress) {
 				// A second trigger, not a failure — the first one is still
 				// downloading and will report on its own.
 				return m.showModal("更新进行中",
-					"已有一个更新正在进行，请等它结束。", "info", modeBrowse), nil
+					"已有一个更新正在进行，请等它结束。", "info", m.page()), nil
 			}
-			return m.showModal("更新失败", msg.err.Error(), "error", modeBrowse), nil
+			return m.showModal("更新失败", msg.err.Error(), "error", m.page()), nil
 		}
 		ver := ""
 		if msg.res != nil {
@@ -870,7 +903,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Windows keeps the old image locked while this process runs it.
 			done += "\n旧版本文件会在下次启动时自动清理。"
 		}
-		return m.showModal("更新完成", done, "info", modeBrowse), nil
+		return m.showModal("更新完成", done, "info", m.page()), nil
 
 	case pauseDoneMsg:
 		m.quitting = false
@@ -885,11 +918,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.mode = modeLogin
 				m.client = client.New(m.cfg)
 				m.loginStatus = "登录已失效，请重新扫码"
+				m = m.dropQueued()
 				return m.showModal("需要重新登录", msg.err.Error(), "error", modeLogin), m.startLogin()
 			}
-			return m.showModal("获取个人信息失败", msg.err.Error(), "error", modeBrowse), nil
+			return m.showAsync(pendingDialog{title: "获取信息失败", body: msg.err.Error(), kind: "error"}), nil
 		}
 		m.profileText = msg.text
+		m.status = ""
 		m.mode = modeProfile
 		return m, nil
 
@@ -936,11 +971,18 @@ const progressCancelLabel = "取消更新"
 // back. Unlike an info modal it is not dismissed by a stray click — the
 // release half of the very click that opened it used to do exactly that —
 // and it carries the one action that makes sense while work is running.
+// brewProgressText is the update dialog body while `brew upgrade` runs.
+func (m model) brewProgressText() string {
+	secs := int(time.Since(m.brewSince).Seconds())
+	return fmt.Sprintf("%s 正在通过 Homebrew 更新（brew upgrade %s）… %d 秒\n（brew 会先刷新索引，可能要几十秒）",
+		m.spinner.View(), update.BrewFormula, secs)
+}
+
 func (m model) showProgress(title, body string) model {
 	m.modalTitle = title
 	m.modalBody = body
 	m.modalKind = "progress"
-	m.modalBack = modeBrowse
+	m.modalBack = m.page()
 	m.confirmAction = ""
 	m.btnFocus = 0
 	m.btnHover = 0
@@ -963,19 +1005,8 @@ func (m model) showConfirm(title, body, action string) model {
 	m.modalTitle = title
 	m.modalBody = body
 	m.modalKind = "confirm"
-	// resume / cancel-all / conflict stay over downloads when relevant
-	back := modeBrowse
-	switch action {
-	case "resume_downloads", "cancel_all_downloads", "conflict_replace":
-		if m.mode == modeDownloads || m.modalBack == modeDownloads {
-			back = modeDownloads
-		}
-	}
-	// if already in downloads or action is download-related from center
-	if m.mode == modeDownloads {
-		back = modeDownloads
-	}
-	m.modalBack = back
+	// Over, and back to, the page the user is on.
+	m.modalBack = m.page()
 	m.confirmAction = action
 	// default highlight on primary (确认 / 替换)
 	m.btnFocus = 1
@@ -1002,6 +1033,10 @@ func (m model) confirmLabels() (okLabel, noLabel string) {
 		okLabel, noLabel = "保持开启", "关闭自动检查"
 	case "quit_choice":
 		okLabel, noLabel = "暂停下载并退出", "后台继续下载"
+	case "launcher_ask":
+		okLabel, noLabel = "添加", "暂不添加"
+	case "launcher_remove":
+		okLabel, noLabel = "移除", "取消"
 	}
 	return okLabel, noLabel
 }
@@ -1034,6 +1069,12 @@ func (m model) activateConfirmBtn(which int) (tea.Model, tea.Cmd) {
 		}
 		return m.chooseQuit(quitPause)
 	}
+	if act == "launcher_ask" {
+		return m.answerLauncherAsk(which == 1)
+	}
+	if act == "launcher_remove" {
+		return m.answerRemoveLauncher(which == 1)
+	}
 	if which == 2 {
 		// secondary
 		m.confirmAction = ""
@@ -1053,7 +1094,7 @@ func (m model) activateConfirmBtn(which int) (tea.Model, tea.Cmd) {
 					m.cfg.DisableUpdateAutoCheck = true
 					_ = m.cfg.Save()
 				}
-				m.mode = modeBrowse
+				m.mode = m.modalBack
 				m.status = "已关闭启动时自动检查（按 u 仍可检查）"
 				return m, nil
 			}
@@ -1064,7 +1105,7 @@ func (m model) activateConfirmBtn(which int) (tea.Model, tea.Cmd) {
 					"update_disable_auto",
 				), nil
 			}
-			m.mode = modeBrowse
+			m.mode = m.modalBack
 			m.status = "已忽略本次更新（按 u 可再检查）"
 			return m, nil
 		}
@@ -1074,7 +1115,7 @@ func (m model) activateConfirmBtn(which int) (tea.Model, tea.Cmd) {
 				m.cfg.DisableUpdateAutoCheck = true
 				_ = m.cfg.Save()
 			}
-			m.mode = modeBrowse
+			m.mode = m.modalBack
 			m.status = "已关闭启动时自动检查（按 u 仍可检查）"
 			return m, nil
 		}
@@ -1088,10 +1129,9 @@ func (m model) activateConfirmBtn(which int) (tea.Model, tea.Cmd) {
 	case "conflict_replace", "cancel_all_downloads", "resume_downloads":
 		m.mode = modeDownloads
 	default:
-		if m.modalBack != 0 {
-			// keep mode for runConfirmed to set
-		}
-		m.mode = modeBrowse
+		// back to the page the dialog was opened from; runConfirmed may
+		// move on from there (login, downloads, a follow-up dialog)
+		m.mode = m.modalBack
 	}
 	if act == "" {
 		m.mode = m.modalBack
@@ -1403,7 +1443,10 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "esc":
-			// Esc → default (primary) button
+			// Esc → default (primary) button; the launcher question's Esc is "not now"
+			if m.modalKind == "confirm" && (m.confirmAction == "launcher_ask" || m.confirmAction == "launcher_remove") {
+				return m.activateConfirmBtn(2)
+			}
 			if m.modalKind == "confirm" && m.confirmAction != "" {
 				return m.activateConfirmBtn(1)
 			}
@@ -1468,6 +1511,10 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc", "enter", "q", " ":
 			m.mode = modeBrowse
 			return m, nil
+		case launcherKey:
+			return m.installLauncher()
+		case launcherRemoveKey:
+			return m.askRemoveLauncher()
 		case "u":
 			m.status = "正在检查更新…"
 			return m, m.cmdCheckUpdate(true)
@@ -1637,7 +1684,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.openMenuAt(x, y), nil
 	case "i":
 		m.loading = true
-		m.status = "加载个人信息…"
+		m.status = "加载信息…"
 		return m, m.fetchProfile()
 	case "o":
 		return m.showConfirm("退出登录", "确定退出当前账号？设备信息会保留。", "logout"), nil
@@ -1673,7 +1720,7 @@ func (m model) openMenuAt(x, y int) model {
 		m.menuItems = m.downloadMenuItems()
 	} else {
 		m.menuItems = []menuEntry{
-			{id: "profile", label: "个人信息"},
+			{id: "profile", label: "信息"},
 			{id: "refresh", label: "刷新"},
 			{id: "download", label: "下载选中"},
 			{id: "downloads", label: "下载中心"},
@@ -1790,7 +1837,7 @@ func (m model) applyMenu(id string) (tea.Model, tea.Cmd) {
 	switch id {
 	case "profile":
 		m.loading = true
-		m.status = "加载个人信息…"
+		m.status = "加载信息…"
 		return m, m.fetchProfile()
 	case "refresh":
 		m.loading = true
@@ -1942,24 +1989,26 @@ func (m model) runConfirmed(action string) (tea.Model, tea.Cmd) {
 	case "update_available":
 		res := m.updateRes
 		if res == nil {
-			m.mode = modeBrowse
 			return m, nil
 		}
 		if res.CanApply {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			m.updateCancel = cancel
-			m = m.showProgress("正在更新",
-				m.spinner.View()+" 正在下载 "+res.AssetName+" …")
+			if res.InstalledVia == update.InstalledViaHomebrew {
+				m.brewSince = time.Now()
+				m = m.showProgress("正在更新", m.brewProgressText())
+			} else {
+				m = m.showProgress("正在更新",
+					m.spinner.View()+" 正在下载 "+res.AssetName+" …")
+			}
 			m.loading = true
 			return m, tea.Batch(m.spinner.Tick, cmdApplyUpdate(ctx, res))
 		}
 		// cannot apply — primary was "知道了"
-		m.mode = modeBrowse
 		m.status = fmt.Sprintf("新版本 %s 可手动获取", res.Latest)
 		return m, nil
 	case "update_disable_auto":
 		// primary = 保持开启 → do nothing, just dismiss
-		m.mode = modeBrowse
 		m.status = "将继续启动时自动检查更新"
 		return m, nil
 	default:
@@ -2030,16 +2079,18 @@ func (m model) resolveConflict(replace bool) (tea.Model, tea.Cmd) {
 // beginQuit pauses active downloads then quits.
 // Wait runs in a tea.Cmd (background), TUI keeps spinning until done.
 func (m model) beginQuit() (tea.Model, tea.Cmd) {
+	m = m.dropQueued()
 	m.stopScan()
 	if m.dlMgr == nil || m.dlMgr.ActiveCount() == 0 || m.quitPref() == quitBackground {
 		return m, tea.Quit
 	}
 	m.quitting = true
+	back := m.page()
 	m.mode = modeModal
 	m.modalKind = "info"
 	m.modalTitle = "正在退出"
 	m.modalBody = m.spinner.View() + " 正在安全暂停下载，请稍候…\n（等待当前分块写完，界面不会卡住）"
-	m.modalBack = modeBrowse
+	m.modalBack = back
 	m.confirmAction = ""
 	mgr := m.dlMgr
 	return m, tea.Batch(
@@ -2094,6 +2145,7 @@ func (m model) doLogout() (tea.Model, tea.Cmd) {
 	if m.loggingOut {
 		return m, nil
 	}
+	m = m.dropQueued()
 	m.loggingOut = true
 	m.status = "正在退出登录…"
 	paused := 0
@@ -2448,20 +2500,43 @@ func (m model) View() string {
 	case modeDownloads:
 		return m.viewDownloads()
 	case modeModal:
-		base := m.viewBrowse()
-		if m.modalBack == modeDownloads {
-			base = m.viewDownloads()
-		}
-		return m.viewWithOverlay(base, m.renderModal())
+		// Draw the dialog over the page it was opened from.
+		return m.viewWithOverlay(m.viewPage(m.modalBack), m.renderModal())
 	case modeMenu:
-		base := m.viewBrowse()
-		if m.menuFrom == modeDownloads {
-			base = m.viewDownloads()
-		}
-		return m.viewWithOverlay(base, m.renderMenu())
+		return m.viewWithOverlay(m.viewPage(m.menuFrom), m.renderMenu())
 	default:
 		return m.viewBrowse()
 	}
+}
+
+// page is the full-screen page the user is on: under a dialog or menu, the
+// one it was opened from. Dialogs return there when they close, so one that
+// is opened over another dialog keeps the page beneath both.
+func (m model) page() mode {
+	p := m.mode
+	switch p {
+	case modeModal:
+		p = m.modalBack
+	case modeMenu:
+		p = m.menuFrom
+	}
+	if p == modeModal || p == modeMenu {
+		return modeBrowse
+	}
+	return p
+}
+
+// viewPage renders a full-screen page as the backdrop of a dialog or menu.
+func (m model) viewPage(p mode) string {
+	switch p {
+	case modeDownloads:
+		return m.viewDownloads()
+	case modeProfile:
+		return m.viewProfile()
+	case modeLogin:
+		return m.viewLogin()
+	}
+	return m.viewBrowse()
 }
 
 func (m model) viewBrowse() string {
@@ -2943,11 +3018,26 @@ func (m model) viewLogin() string {
 
 func (m model) viewProfile() string {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("个人信息"))
+	b.WriteString(titleStyle.Render("信息"))
 	b.WriteString("\n\n")
-	b.WriteString(panelStyle.Width(min(m.width-2, 72)).Render(m.profileText))
+	text := m.profileText
+	if line := launcherInfoLine(); line != "" {
+		text = strings.TrimRight(text, "\n") + "\n" + line
+	}
+	b.WriteString(panelStyle.Width(min(m.width-2, 72)).Render(text))
 	b.WriteString("\n")
-	b.WriteString(helpStyle.Render("u 检查更新 · Esc / Enter / 单击 返回"))
+	help := "u 检查更新 · Esc / Enter / 单击 返回"
+	if line := launcherInfoLine(); line != "" {
+		if launcherInstalled() {
+			help = launcherRemoveKey + " 移除启动台入口 · " + help
+		} else {
+			help = launcherKey + " 添加到启动台 · " + help
+		}
+	}
+	b.WriteString(helpStyle.Render(help))
+	if m.status != "" {
+		b.WriteString("\n" + helpStyle.Render(m.status))
+	}
 	return b.String()
 }
 

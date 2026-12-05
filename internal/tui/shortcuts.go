@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 
+	"github.com/ButterFuture/GoQuark/internal/launcher"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -32,10 +33,12 @@ var (
 var (
 	browseKeys = []keyGroup{
 		{"选择", []keyHint{{"单击", "选中"}, {"空格", "多选"}, {"a", "全选"}, {"c", "清除选择"}}},
-		{"浏览", []keyHint{{"enter/双击", "打开"}, {"←/h", "上一级"}, {"↑↓/jk", "移动"}, {"PgUp/PgDn", "翻页"}, {"g/e", "首行/末行"}, {"r", "刷新"}}},
-		{"下载与账号", []keyHint{{"d", "下载所选"}, {"t", "下载中心"}, {"右键/m", "菜单"}, {"i", "个人信息"}, {"o", "退出登录"}, {"u", "检查更新"}}},
-		{"其他", []keyHint{{"?", "快捷键"}, {"q", "退出"}}},
+		{"浏览", []keyHint{{"enter/双击", "打开"}, {"←/h", "上一级"}, {"↑↓/jk", "移动"}, {"PgUp/PgDn", "翻页"}, {"g/e", "首行/末行"}, {"r", "刷新"}, {"?", "快捷键"}, {"q", "退出"}}},
+		{"下载与账号", []keyHint{{"d", "下载所选"}, {"t", "下载中心"}, {"右键/m", "菜单"}, {"i", "信息"}, {"o", "退出登录"}, {"u", "检查更新"}}},
 	}
+	// launcherHint joins 下载与账号 on macOS, where the launcher exists; the
+	// panel has no line to spare for a group of its own.
+	launcherHint = keyHint{"信息页 " + launcherKey + "/" + launcherRemoveKey, "添加/移除启动台"}
 	downloadKeys = []keyGroup{
 		{"浏览", []keyHint{{"↑↓/jk", "移动"}, {"PgUp/PgDn", "翻页"}, {"g/e", "首行/末行"}, {"enter/双击", "打开文件夹"}, {"esc/b", "返回"}}},
 		{"任务", []keyHint{{"p", "全部暂停"}, {"r", "全部恢复"}, {"x", "全部取消"}, {"c", "清除已完成"}}},
@@ -107,6 +110,10 @@ func (m model) showShortcuts() model {
 	groups := browseKeys
 	if m.mode == modeDownloads {
 		groups = downloadKeys
+	} else if launcher.Supported() {
+		groups = append([]keyGroup{}, browseKeys...)
+		last := &groups[len(groups)-1]
+		last.keys = append(append([]keyHint{}, last.keys...), launcherHint)
 	}
 	return m.showModal("快捷键", shortcutsBody(groups), "help", m.mode)
 }

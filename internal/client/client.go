@@ -2,26 +2,28 @@ package client
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ButterFuture/GoQuark/internal/config"
 	"github.com/ButterFuture/GoQuark/internal/device"
-	utls "github.com/refraction-networking/utls"
 )
 
 const (
 	PanDomain   = "https://pan.quark.cn"
 	DriveDomain = "https://drive-pc.quark.cn"
 )
+
+// Shared across client rebinds too: a rotated cookie or changed config must
+// not give still-running downloads and new tasks separate twelve-slot pools.
+var downloadSlots = make(chan struct{}, 12)
 
 // AuthError means the session is no longer accepted by the server.
 // Official codes: 31001/31004 ("请重新登录"), pan NO_AUTH / AUTH_ERROR*.
@@ -47,128 +49,30 @@ func IsAuthError(err error) bool {
 
 // Client is the Quark HTTP API client.
 type Client struct {
-	cfg *config.Config
-	api *http.Client // standard TLS for JSON APIs
-	dl  *http.Client // utls Chrome fingerprint for CDN download
+	cfg         *config.Config
+	api         *http.Client
+	dl          *http.Client
+	memberOnce  sync.Once
+	memberLimit int
 }
 
 func New(cfg *config.Config) *Client {
-	c := &Client{cfg: cfg}
-	c.api = &http.Client{
-		Timeout: 60 * time.Second,
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   15 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			ForceAttemptHTTP2: true,
-			MaxIdleConns:      64,
-			IdleConnTimeout:   90 * time.Second,
-		},
-		// Official Electron session auto-persists Set-Cookie; we do it in DoJSON.
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("too many redirects")
-			}
-			return nil
-		},
+	return &Client{
+		cfg: cfg,
+		api: &http.Client{Timeout: 60 * time.Second, Transport: NewBrowserTransport(false)},
+		dl: &http.Client{Transport: &limitedTransport{
+			base: NewBrowserTransport(true), slots: downloadSlots,
+		}},
 	}
-	c.dl = newDownloadClient()
-	return c
-}
-
-func newDownloadClient() *http.Client {
-	// IMPORTANT: CDN hosts (dl-pc-*.drive.quark.cn) negotiate HTTP/2.
-	// Using utls DialTLSContext WITHOUT wiring http2.Transport caused:
-	//   malformed HTTP response "\x00\x00\x12\x04..."  (raw h2 SETTINGS frame)
-	// because net/http expected HTTP/1.1 on that conn.
-	//
-	// Fix: standard TLS with ALPN h2/http1.1 + ForceAttemptHTTP2.
-	// CDN URLs already carry auth_key tokens; Chrome JA3 is less critical
-	// here than for the JSON API (which still uses the default transport).
-	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   128,
-		MaxConnsPerHost:       0,
-		IdleConnTimeout:       120 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		DisableCompression:    true,
-		ReadBufferSize:        256 << 10,
-		WriteBufferSize:       64 << 10,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			NextProtos: []string{"h2", "http/1.1"},
-		},
-	}
-	return &http.Client{Transport: tr, Timeout: 0}
-}
-
-// newDownloadClientUTLS is kept as an optional HTTP/1.1-only path if needed.
-// Callers should prefer newDownloadClient() which supports h2.
-func newDownloadClientUTLS() *http.Client {
-	dialTLS := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-		raw, err := d.DialContext(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		if tc, ok := raw.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-			_ = tc.SetKeepAlive(true)
-			_ = tc.SetReadBuffer(2 << 20)
-		}
-		host, _, _ := net.SplitHostPort(addr)
-		// HelloCustom + explicit ALPN http/1.1 only — never speak h2 on this conn
-		// because this transport is HTTP/1.1-only.
-		uconn := utls.UClient(raw, &utls.Config{
-			ServerName: host,
-			NextProtos: []string{"http/1.1"},
-		}, utls.HelloChrome_Auto)
-		// Re-apply ALPN after fingerprint preset (presets may override NextProtos)
-		if err := uconn.BuildHandshakeState(); err == nil {
-			// BuildHandshakeState already done by Handshake; set via config only.
-		}
-		if err := uconn.HandshakeContext(ctx); err != nil {
-			_ = raw.Close()
-			return nil, err
-		}
-		// If server still picked h2 (ignored our ALPN), connection is unusable
-		// with HTTP/1.1 transport — caller should fall back to newDownloadClient.
-		return uconn, nil
-	}
-	tr := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		ForceAttemptHTTP2:   false,
-		MaxIdleConns:        256,
-		MaxIdleConnsPerHost: 128,
-		IdleConnTimeout:     120 * time.Second,
-		DisableCompression:  true,
-		ReadBufferSize:      256 << 10,
-		DialTLSContext:      dialTLS,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-	}
-	return &http.Client{Transport: tr, Timeout: 0}
 }
 
 func (c *Client) DownloadHTTP() *http.Client { return c.dl }
 func (c *Client) Config() *config.Config     { return c.cfg }
 
 func (c *Client) setCommon(req *http.Request) {
-	req.Header.Set("User-Agent", device.UA(c.cfg.Device))
+	device.SetBrowserHeaders(req)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Referer", "https://pan.quark.cn/")
+	req.Header.Set("Referer", PanDomain)
 	req.Header.Set("Origin", "https://pan.quark.cn")
 	if ck := c.cfg.CookieHeader(); ck != "" {
 		req.Header.Set("Cookie", ck)
@@ -190,31 +94,12 @@ func (c *Client) DoJSONCtx(ctx context.Context, method, rawURL string, query url
 		return nil, err
 	}
 	q := u.Query()
-	if q.Get("pr") == "" {
-		q.Set("pr", "ucpro")
-	}
-	if q.Get("fr") == "" {
-		q.Set("fr", "pc")
-	}
-	// Official Mac client also sends sys=darwin on drive/pan params.
-	if q.Get("sys") == "" {
-		sys := c.cfg.Device.Platform
-		if sys == "" {
-			sys = "darwin"
-		}
-		q.Set("sys", sys)
-	}
-	if q.Get("mi") == "" && c.cfg.Device.DeviceName != "" {
-		q.Set("mi", c.cfg.Device.DeviceName)
-	}
 	for k, vs := range query {
-		for _, v := range vs {
-			q.Set(k, v)
+		if len(vs) > 0 {
+			q[k] = append([]string(nil), vs...)
 		}
 	}
-	if q.Get("mi") == "" && c.cfg.Device.DeviceName != "" {
-		q.Set("mi", c.cfg.Device.DeviceName)
-	}
+	c.withCommonParams(q, u.Hostname())
 	u.RawQuery = q.Encode()
 
 	var rdr io.Reader
@@ -282,31 +167,45 @@ func (c *Client) DoJSONCtx(ctx context.Context, method, rawURL string, query url
 	return out, nil
 }
 
+// Base defaults are merged first. The renderer's session identity is merged
+// last, so a request cannot accidentally replace ut/ve/guid with another device.
+func (c *Client) withCommonParams(q url.Values, host string) {
+	d := c.cfg.DeviceSnapshot()
+	if q.Get("pr") == "" {
+		q.Set("pr", "ucpro")
+	}
+	if q.Get("fr") == "" {
+		q.Set("fr", "pc")
+	}
+	// Official Mac client also sends sys=darwin on drive/pan params.
+	if q.Get("sys") == "" {
+		sys := d.Platform
+		if sys == "" {
+			sys = "darwin"
+		}
+		q.Set("sys", sys)
+	}
+	if host == "drive-pc.quark.cn" && q.Has("mi") && q.Get("mi") == "" && d.DeviceName != "" {
+		q.Set("mi", d.DeviceName)
+	}
+	q.Set("ve", device.ClientVersion)
+	if ut := device.APIUT(d); ut != "" {
+		q.Set("ut", ut)
+	}
+	if guid := device.APIGUID(d); guid != "" {
+		q.Set("guid", guid)
+	}
+}
+
 func (c *Client) ingestCookies(resp *http.Response) {
 	if resp == nil {
 		return
 	}
-	updated := false
+	cookies := make(map[string]string)
 	for _, ck := range resp.Cookies() {
-		if ck.Name == "" {
-			continue
-		}
-		// empty value = delete
-		if ck.Value == "" {
-			if c.cfg.Session.Cookies != nil {
-				if _, ok := c.cfg.Session.Cookies[ck.Name]; ok {
-					delete(c.cfg.Session.Cookies, ck.Name)
-					updated = true
-				}
-			}
-			continue
-		}
-		c.cfg.UpsertCookie(ck.Name, ck.Value)
-		updated = true
+		cookies[ck.Name] = ck.Value
 	}
-	if updated {
-		_ = c.cfg.Save()
-	}
+	_ = c.cfg.MergeCookies(cookies)
 }
 
 func detectAuthPayload(out map[string]any, httpStatus int, rawURL string) *AuthError {

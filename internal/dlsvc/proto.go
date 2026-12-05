@@ -1,6 +1,6 @@
 // Package dlsvc runs one download manager per config directory as a small
 // background service, so the TUI, MCP and CLI of the same user share one queue
-// and one downloads.json instead of overwriting each other's.
+// and one download history instead of overwriting each other's.
 //
 // The first process that needs downloads starts `goquark download-service`;
 // the service holds downloads.lock for its lifetime and listens on a unix
@@ -25,7 +25,7 @@ const (
 	sockName  = "download-service.sock"
 	lockName  = "downloads.lock"
 	logName   = "download-service.log"
-	stateName = "downloads.json"
+	stateName = "downloads.db" // SQLite; imports an earlier downloads.json once
 )
 
 // maxSockPath keeps under the smallest unix socket path limit (104 bytes on

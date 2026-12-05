@@ -38,7 +38,7 @@ func TestShortcutPanel(t *testing.T) {
 	}
 	panel := m.renderModal()
 	plain := xansi.Strip(panel)
-	for _, want := range []string{"空格", "全选", "上一级", "下载中心", "个人信息", "退出登录", "检查更新", "刷新"} {
+	for _, want := range []string{"空格", "全选", "上一级", "下载中心", "信息", "退出登录", "检查更新", "刷新"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("panel lacks %q", want)
 		}

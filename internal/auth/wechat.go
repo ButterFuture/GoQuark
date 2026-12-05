@@ -72,7 +72,7 @@ const (
 	wxAppID    = "wxcde89ee65c11b66a"
 	wxClientID = "386" // desktop client (532 is the web page's)
 	// UA of the client's login window.
-	wxUA         = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_information_ch"
+	wxUA         = device.SessionUA
 	wxAcceptLang = "zh-CN,zh;q=0.9"
 	// WeChatQRLifetime is how long WeChat keeps a login QR valid; it is the
 	// default wait so the login never gives up on a QR that still works.
@@ -108,6 +108,7 @@ type wxFlow struct {
 	cfg  *config.Config
 	jar  http.CookieJar
 	hc   *http.Client
+	page string // login page including the optional encrypted device identity
 	uuid string
 	uop  string // authorize URL embedded in qrconnect (its t must not change)
 	qc   string // full qrconnect URL
@@ -121,6 +122,7 @@ func newWxFlow(cfg *config.Config) *wxFlow {
 		hc: &http.Client{
 			Timeout:       40 * time.Second, // WeChat holds a long poll ~25s
 			Jar:           jar,
+			Transport:     loginTransport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
@@ -150,7 +152,18 @@ func (f *wxFlow) get(ctx context.Context, u, referer, accept string) (*http.Resp
 // order the login window does. It returns the string the QR encodes.
 func (f *wxFlow) start(ctx context.Context) (string, error) {
 	ep := wxEndpoints
-	resp, page, err := f.get(ctx, ep.LoginPage, "", acceptHTML)
+	u, err := url.Parse(ep.LoginPage)
+	if err != nil {
+		return "", err
+	}
+	if f.cfg.Device.LoginUT != "" {
+		q := u.Query()
+		q.Set("ut", f.cfg.Device.LoginUT)
+		q.Set("uc_param_str", "utprfr")
+		u.RawQuery = q.Encode()
+	}
+	f.page = u.String()
+	resp, page, err := f.get(ctx, f.page, "", acceptHTML)
 	if err != nil {
 		return "", fmt.Errorf("wechat login page: %w", err)
 	}
@@ -159,9 +172,13 @@ func (f *wxFlow) start(ctx context.Context) (string, error) {
 	}
 
 	t := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	f.uop = ep.Authorize + "?" + orderedQuery(
+	uopParams := []string{
 		"client_id", wxClientID, "display", "pc", "change_uid", "0", "t", t,
-		"third_party_name", "wechat", "la", "zh", "redirect_uri", ep.LoginPage)
+		"third_party_name", "wechat", "la", "zh", "redirect_uri", f.page}
+	if f.cfg.Device.LoginUT != "" {
+		uopParams = append(uopParams, "ut", f.cfg.Device.LoginUT, "uc_param_str", "utprfr")
+	}
+	f.uop = ep.Authorize + "?" + orderedQuery(uopParams...)
 	kv := []string{"login_type", "jssdk", "self_redirect", "true", "appid", wxAppID,
 		"scope", "snsapi_login", "fast_login", "0"}
 	if m := wxCSSRe.FindSubmatch(page); m != nil {
@@ -265,7 +282,7 @@ func (f *wxFlow) ticket(ctx context.Context, code string) (string, error) {
 
 // finish turns a service ticket into a saved session, like the Quark-app flow.
 func (f *wxFlow) finish(st string) (json.RawMessage, map[string]string, error) {
-	hc := &http.Client{Timeout: 20 * time.Second, Jar: f.jar}
+	hc := &http.Client{Timeout: 20 * time.Second, Jar: f.jar, Transport: f.hc.Transport}
 	user, cookies, err := panLogin(hc, f.cfg, st)
 	if err != nil {
 		return nil, nil, err

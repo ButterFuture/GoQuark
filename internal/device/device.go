@@ -7,9 +7,6 @@
 //	deviceName = `${ModelName} ${username}`  // note the SPACE
 //	// fallback: `Mac ${username}`
 //	// each part truncated to 20 runes
-//
-// Requests inject mi=deviceName; empty mi makes the server fall back to User-Agent
-// (which is why device list showed "Mozilla/5.0 (Macintosh; ...").
 package device
 
 import (
@@ -18,16 +15,67 @@ import (
 	"fmt"
 	"math/big"
 	mrand "math/rand"
+	"net/http"
+	"os/user"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/ButterFuture/GoQuark/internal/config"
 	"github.com/ButterFuture/GoQuark/internal/demobuild"
+	"github.com/ButterFuture/GoQuark/internal/uc"
+	"github.com/google/uuid"
 )
 
 // Crockford base32 alphabet (OpenUTDID-style machine id).
 const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+const ClientVersion = "3.24.0"
+
+// useRealDeviceName enables host hardware and account names for newly generated
+// device nicknames. Keep it off to use the simulated PC profile by default.
+// Existing saved names and explicit --nickname values keep their priority.
+const useRealDeviceName = false
+
+// SessionUA is shared by API, login and CDN requests.
+const SessionUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_information_ch"
+
+// SetBrowserHeaders describes the macOS renderer making a JSON fetch.
+func SetBrowserHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", SessionUA)
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	req.Header.Set("Sec-CH-UA", `"Chromium";v="112", "Google Chrome";v="112", "Not:A-Brand";v="99"`)
+	req.Header.Set("Sec-CH-UA-Mobile", "?0")
+	req.Header.Set("Sec-CH-UA-Platform", `"macOS"`)
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	site := "same-site"
+	if req.URL.Hostname() == "pan.quark.cn" {
+		site = "same-origin"
+	}
+	req.Header.Set("Sec-Fetch-Site", site)
+}
+
+// APIUT and login use an encrypted UTDID, never QUARK_WSGUID (the encrypted
+// local GUID). Keep the existing local fallback for profiles without a component.
+func APIUT(d config.Device) string {
+	return LoginUT(d)
+}
+
+func APIGUID(d config.Device) string {
+	return d.WSGUID
+}
+
+// LoginUT keeps the encrypted UTDID separate from the encrypted local GUID.
+// The stable GUID is a compatibility fallback for the app token API, not an
+// implementation of Quark's security component.
+func LoginUT(d config.Device) string {
+	if d.LoginUT != "" {
+		return d.LoginUT
+	}
+	return d.UCGUID
+}
 
 // MacModel is Apple hardware model identifier + marketing Model Name.
 type MacModel struct {
@@ -60,11 +108,11 @@ var macModels = []MacModel{
 	{"Macmini8,1", "Mac mini", "x86_64"},
 }
 
-// Short usernames similar to macOS account short names / display fragments.
 var cnUsernames = []string{
 	"chen", "li", "wang", "zhang", "liu", "yang", "huang", "zhao", "zhou", "wu",
 	"xiaoming", "xiaohong", "dapeng", "yifan", "haoran", "zihan", "yuxuan",
 }
+
 var enUsernames = []string{
 	"alex", "chris", "david", "emma", "jack", "james", "kevin", "leo",
 	"lisa", "lucy", "mike", "nina", "ryan", "sam", "tom", "amy", "jason", "helen",
@@ -81,43 +129,74 @@ func EnsureDevice(cfg *config.Config, nameOverride string) error {
 	if demobuild.Enabled {
 		return ensureDemoDevice(cfg, nameOverride)
 	}
-	if cfg.HasDevice() {
-		changed := false
-		if nameOverride != "" && nameOverride != cfg.Device.DeviceName {
-			cfg.Device.DeviceName = clipPart(nameOverride)
-			changed = true
-		} else if !IsPlausibleDeviceName(cfg.Device.DeviceName) {
-			// Repair old "陈的MacBook Pro" style or UA-like names.
-			cfg.Device.DeviceName = GenerateDeviceName(modelNameFromID(cfg.Device.Model), nil)
-			changed = true
+	if nameOverride != "" && !IsPlausibleDeviceName(nameOverride) {
+		return fmt.Errorf("invalid device name %q: use the \"<model> <user>\" form, e.g. \"MacBook Pro chen\"", nameOverride)
+	}
+	return cfg.UpdateDevice(func(d *config.Device) error {
+		rng := mrand.New(mrand.NewSource(time.Now().UnixNano()))
+		model := macModels[rng.Intn(len(macModels))]
+		var err error
+		if d.MachineID == "" {
+			d.MachineID, err = GenerateMachineID()
+			if err != nil {
+				return err
+			}
 		}
-		if changed {
-			return cfg.Save()
+		if d.UCGUID == "" {
+			d.UCGUID, err = generateUCGUID()
+			if err != nil {
+				return err
+			}
+		}
+		if d.Model == "" {
+			d.Model = model.Identifier
+		}
+		if nameOverride != "" {
+			d.DeviceName = normalizeDeviceName(nameOverride)
+		} else if !IsPlausibleDeviceName(d.DeviceName) {
+			d.DeviceName = GenerateDeviceName(modelNameFromID(d.Model), rng)
+		}
+		if d.OSVersion == "" {
+			d.OSVersion = osVersions[rng.Intn(len(osVersions))]
+		}
+		if d.Arch == "" {
+			d.Arch = model.Arch
+		}
+		if d.Platform == "" {
+			d.Platform = "darwin"
+		}
+		if d.CreatedAt == "" {
+			d.CreatedAt = time.Now().Format(time.RFC3339)
+		}
+		// Existing identities are never rotated on login, rename or startup. The
+		// encrypted UTDID itself is sufficient to recover client_info in memory;
+		// no plaintext identity file or separate sidecar is necessary.
+		if d.LoginUT == "" {
+			raw, err := uc.NewUTDID()
+			if err != nil {
+				return err
+			}
+			d.LoginUT, err = uc.Encrypt(raw)
+			if err != nil {
+				return err
+			}
+		}
+		if d.WSGUID == "" {
+			d.WSGUID, err = uc.Encrypt(d.UCGUID)
+			if err != nil {
+				return err
+			}
 		}
 		return nil
-	}
-	rng := mrand.New(mrand.NewSource(time.Now().UnixNano()))
-	model := macModels[rng.Intn(len(macModels))]
-	id, err := GenerateMachineID()
+	})
+}
+
+func generateUCGUID() (string, error) {
+	id, err := uuid.NewRandom()
 	if err != nil {
-		return err
+		return "", err
 	}
-	name := nameOverride
-	if name == "" {
-		name = GenerateDeviceName(model.Name, rng)
-	} else {
-		name = clipPart(name)
-	}
-	cfg.Device = config.Device{
-		MachineID:  id,
-		DeviceName: name,
-		Model:      model.Identifier,
-		OSVersion:  osVersions[rng.Intn(len(osVersions))],
-		Arch:       model.Arch,
-		Platform:   "darwin",
-		CreatedAt:  time.Now().Format(time.RFC3339),
-	}
-	return cfg.Save()
+	return id.String(), nil
 }
 
 // GenerateMachineID creates a 24-char Crockford base32 ID (OpenUTDID-like).
@@ -142,25 +221,46 @@ func encodeCrockford(src []byte) string {
 	return string(out)
 }
 
-// GenerateDeviceName matches official PC client:
+// GenerateDeviceName uses the simulated profile unless useRealDeviceName is
+// enabled. Both modes keep the PC client's nickname shape:
 //
 //	`${Model Name} ${username}`  e.g. "MacBook Pro chen", "Mac mini lisa"
 //
 // Official truncates each part to 20 runes.
 func GenerateDeviceName(modelName string, rng *mrand.Rand) string {
+	if useRealDeviceName {
+		return realDeviceName()
+	}
 	if rng == nil {
 		rng = mrand.New(mrand.NewSource(time.Now().UnixNano()))
 	}
 	if modelName == "" {
 		modelName = "MacBook Pro"
 	}
-	var user string
+	var username string
 	if rng.Intn(10) < 6 {
-		user = cnUsernames[rng.Intn(len(cnUsernames))]
+		username = cnUsernames[rng.Intn(len(cnUsernames))]
 	} else {
-		user = enUsernames[rng.Intn(len(enUsernames))]
+		username = enUsernames[rng.Intn(len(enUsernames))]
 	}
-	return clipPart(modelName) + " " + clipPart(user)
+	return clipPart(modelName) + " " + clipPart(username)
+}
+
+func realDeviceName() string {
+	username := "用户"
+	if u, err := user.Current(); err == nil && strings.TrimSpace(u.Username) != "" {
+		username = u.Username
+	}
+	return systemDeviceName(runtime.GOOS, username, runHardwareCommand)
+}
+
+// Preserve the separating space when either part of a custom name is long.
+func normalizeDeviceName(name string) string {
+	parts := strings.Fields(name)
+	if len(parts) < 2 {
+		return clipPart(name)
+	}
+	return clipPart(strings.Join(parts[:len(parts)-1], " ")) + " " + clipPart(parts[len(parts)-1])
 }
 
 // IsPlausibleDeviceName reports whether name looks like official "Model user" form.
@@ -170,11 +270,13 @@ func IsPlausibleDeviceName(name string) bool {
 		return false
 	}
 	// UA leak
-	if strings.HasPrefix(name, "Mozilla/") || strings.Contains(name, "AppleWebKit") {
+	if strings.Contains(name, "Mozilla/") || strings.Contains(name, "AppleWebKit") {
 		return false
 	}
 	// Old Chinese ComputerName style we used before: "陈的MacBook Pro"
-	if strings.Contains(name, "的") {
+	// A real username may contain 的; only reject that prefix on the model.
+	first := strings.Fields(name)[0]
+	if strings.Contains(first, "的Mac") || strings.Contains(first, "的iMac") {
 		return false
 	}
 	// Official form has a space between model and user (except bare fallback "Mac user" still has space)
@@ -198,9 +300,9 @@ func clipPart(s string) string {
 }
 
 func modelNameFromID(id string) string {
-	for _, m := range macModels {
-		if m.Identifier == id {
-			return m.Name
+	for _, model := range macModels {
+		if model.Identifier == id {
+			return model.Name
 		}
 	}
 	return "MacBook Pro"
@@ -208,30 +310,15 @@ func modelNameFromID(id string) string {
 
 // ClientInfoString matches official getClientInfo() join format (backtick-separated).
 func ClientInfoString(d config.Device) string {
-	parts := []string{
-		"ip:",
-		"machine:",
-		"imei:",
-		"imsi:",
-		"sn:",
-		"app_name:quark-cloud-drive",
-		"os:" + d.Platform,
-		"mac:",
-		"idfa:",
-		"utdid:" + d.MachineID,
-		"port:",
-		"game_id:",
-		"net_type:wifi",
-		"client_identity:netdiskweb",
-	}
-	return strings.Join(parts, "`")
+	// Public diagnostics retain the shape without disclosing the raw UTDID.
+	return uc.NewClientInfo(d.Platform, "").String()
 }
 
 // UA builds Electron PC client User-Agent on Mac.
 // Must NOT be used as device display name — that is mi/deviceName.
 func UA(d config.Device) string {
 	_ = d
-	return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.24.0 Chrome/112.0.5615.165 Electron/24.0.0 Safari/537.36"
+	return SessionUA
 }
 
 // SeedFromMachine returns a deterministic seed from machine id (for tests).
@@ -242,7 +329,14 @@ func SeedFromMachine(id string) int64 {
 	return int64(binary.BigEndian.Uint64([]byte(id[:8])))
 }
 
-// DebugString for logging (no secrets).
+// PublicProfile omits official security-component values from device displays.
+func PublicProfile(d config.Device) config.Device {
+	d.LoginUT = ""
+	d.WSGUID = ""
+	return d
+}
+
+// DebugString omits private device identifiers.
 func DebugString(d config.Device) string {
-	return fmt.Sprintf("%s | %s | %s", d.DeviceName, d.Model, d.MachineID)
+	return fmt.Sprintf("%s | %s", d.DeviceName, d.Model)
 }

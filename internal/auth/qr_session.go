@@ -139,7 +139,7 @@ func StartQRLogin(cfg *config.Config, opt Options) (*QRSession, error) {
 	}
 
 	jar, _ := cookiejar.New(nil)
-	hc := &http.Client{Timeout: 20 * time.Second, Jar: jar}
+	hc := &http.Client{Timeout: 20 * time.Second, Jar: jar, Transport: loginTransport}
 	token, err := getToken(hc, cfg)
 	if err != nil {
 		return nil, err
@@ -198,7 +198,7 @@ func PollQRLogin(cfg *config.Config, sess *QRSession) (*PollResult, error) {
 	}
 
 	jar, _ := cookiejar.New(nil)
-	hc := &http.Client{Timeout: 20 * time.Second, Jar: jar}
+	hc := &http.Client{Timeout: 20 * time.Second, Jar: jar, Transport: loginTransport}
 	ticket, status, msg, err := pollTicket(hc, cfg, sess.Token)
 	if err != nil {
 		return &PollResult{

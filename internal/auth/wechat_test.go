@@ -25,6 +25,7 @@ type fakeWx struct {
 	n     int
 	lasts []string // last= of each poll
 	auth  url.Values
+	page  url.Values
 	refs  map[string]string // path → Referer
 }
 
@@ -52,6 +53,7 @@ func (f *fakeWx) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/wechat_qrcode":
+		f.page = r.URL.Query()
 		fmt.Fprint(w, "<script>function displayQrCode() { btoa(unescape(encodeURIComponent(`.x{}`))) }</script>")
 	case "/connect/qrconnect":
 		fmt.Fprint(w, `<img class="qrcode" src="/connect/qrcode/UUID-1">`)
@@ -71,6 +73,51 @@ func (f *fakeWx) serve(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, f.srv.URL+"/wechat_qrcode?desktop=1&service_ticket=ST-1", http.StatusFound)
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+func TestWeChatEncryptedIdentityIsForwarded(t *testing.T) {
+	f := newFakeWx(t, "405")
+	cfg, _ := config.Load(t.TempDir() + "/config.json")
+	cfg.Device.UCGUID = "api-guid-must-not-be-sent-as-encrypted-ut"
+	cfg.Device.LoginUT = "encrypted+value/with=padding"
+	flow := newWxFlow(cfg)
+	if _, err := flow.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := flow.ticket(context.Background(), "WXCODE"); err != nil {
+		t.Fatal(err)
+	}
+	for where, q := range map[string]url.Values{"page": f.page, "authorize": f.auth} {
+		if q.Get("ut") != cfg.Device.LoginUT || q.Get("uc_param_str") != "utprfr" {
+			t.Errorf("%s lost encrypted identity: %v", where, q)
+		}
+	}
+	u, _ := url.Parse(f.auth.Get("redirect_uri"))
+	if u.Query().Get("ut") != cfg.Device.LoginUT {
+		t.Error("redirect URI lost encrypted identity")
+	}
+	if got := baseParams(cfg).Get("ut"); got != cfg.Device.LoginUT {
+		t.Errorf("app ut=%s", got)
+	}
+}
+
+func TestWeChatDoesNotPretendGUIDIsEncryptedUT(t *testing.T) {
+	f := newFakeWx(t, "405")
+	cfg, _ := config.Load(t.TempDir() + "/config.json")
+	cfg.Device.UCGUID = "stable-api-guid"
+	flow := newWxFlow(cfg)
+	if _, err := flow.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := flow.ticket(context.Background(), "WXCODE"); err != nil {
+		t.Fatal(err)
+	}
+	if f.page.Get("ut") != "" || f.auth.Get("ut") != "" {
+		t.Error("raw GUID used as encrypted login UT")
+	}
+	if got := baseParams(cfg).Get("ut"); got != cfg.Device.UCGUID {
+		t.Errorf("app compatibility fallback=%q", got)
 	}
 }
 

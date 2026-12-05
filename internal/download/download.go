@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ButterFuture/GoQuark/internal/client"
+	"github.com/ButterFuture/GoQuark/internal/device"
 )
 
 // Options for multi-part download.
@@ -27,7 +28,7 @@ type Options struct {
 
 // Small-file threshold: below this, use single GET (no Range multipart).
 // Official client: partition when size >= 8 MiB; we also use single stream for tiny CDN objects.
-const smallFileMax = 4 << 20 // 4 MiB
+const partitionMin = 8 << 20 // 8 MiB, inclusive
 
 // File downloads url into dest using official-like multipart strategy.
 func File(ctx context.Context, c *client.Client, dlURL, dest string, opt Options) error {
@@ -42,13 +43,6 @@ func File(ctx context.Context, c *client.Client, dlURL, dest string, opt Options
 			opt.PartSize = 4 << 20 // official default
 		}
 	}
-	if opt.Concurrency <= 0 {
-		opt.Concurrency = cfg.Concurrency
-		if opt.Concurrency <= 0 {
-			opt.Concurrency = 12 // VIP fallback taskMaxParallelNum
-		}
-	}
-
 	cookie := cfg.CookieHeader()
 	hc := c.DownloadHTTP()
 
@@ -60,15 +54,27 @@ func File(ctx context.Context, c *client.Client, dlURL, dest string, opt Options
 	if opt.Limit > 0 && opt.Limit < total {
 		target = opt.Limit
 	}
+	if opt.Resume {
+		if _, err := os.Stat(partMapPath(dest)); err == nil {
+			// Older builds partitioned 4–8 MiB files too. Their full-size
+			// sparse destination is not a completed single-stream download.
+			if supportsRange && target > 0 {
+				opt.Concurrency = c.DownloadConcurrency(ctx, opt.Concurrency)
+				return downloadMultipart(ctx, hc, dlURL, cookie, dest, target, opt)
+			}
+			opt.Resume = false
+		}
+	}
 
 	// Official SUPPORT_PARTITION at >= 8 MiB; keep single stream for smaller.
-	if target > 0 && target <= smallFileMax {
+	if target > 0 && target < partitionMin {
 		return downloadSingle(ctx, hc, dlURL, cookie, dest, target, opt)
 	}
 	if !supportsRange || target <= 0 {
 		return downloadSingle(ctx, hc, dlURL, cookie, dest, target, opt)
 	}
 
+	opt.Concurrency = c.DownloadConcurrency(ctx, opt.Concurrency)
 	return downloadMultipart(ctx, hc, dlURL, cookie, dest, target, opt)
 }
 
@@ -108,7 +114,7 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 	}
 	setCDN(req, cookie)
 	var resumeFrom int64
-	if opt.Resume && expected > smallFileMax {
+	if opt.Resume && expected > 0 {
 		if fi, e := os.Stat(dest); e == nil && fi.Size() > 0 && fi.Size() < expected {
 			resumeFrom = fi.Size()
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", resumeFrom))
@@ -123,6 +129,16 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	if resumeFrom > 0 && resp.StatusCode == http.StatusOK {
+		// A server may ignore Range. Restart instead of appending a full file.
+		resumeFrom = 0
+	}
+	if resp.StatusCode == http.StatusPartialContent {
+		start, _, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || start != resumeFrom {
+			return fmt.Errorf("unexpected Content-Range %q for offset %d", resp.Header.Get("Content-Range"), resumeFrom)
+		}
 	}
 
 	flags := os.O_CREATE | os.O_RDWR
@@ -157,12 +173,16 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 	defer prog.Stop()
 
 	buf := make([]byte, 256<<10)
+	var reader io.Reader = resp.Body
+	if opt.Limit > 0 {
+		reader = io.LimitReader(reader, max64(0, opt.Limit-resumeFrom))
+	}
 	start := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		n, rerr := resp.Body.Read(buf)
+		n, rerr := reader.Read(buf)
 		if n > 0 {
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				return werr
@@ -184,6 +204,9 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 		}
 		if expected > 0 && got < expected {
 			return fmt.Errorf("incomplete: %d/%d in %s", got, expected, time.Since(start).Round(time.Millisecond))
+		}
+		if expected > 0 && got > expected {
+			return fmt.Errorf("unexpected size: %d/%d", got, expected)
 		}
 	}
 	if opt.OnProgress != nil {
@@ -633,18 +656,24 @@ func warm(ctx context.Context, hc *http.Client, dlURL, cookie string, n int) {
 	wg.Wait()
 }
 
-// setCDN: official CDN GET is lean — Cookie + Cache-Control (+ Range by caller).
-// Heavy Origin/Referer/UA on CDN was measured slower than lean headers.
+// setCDN uses the session UA explicitly, including probes and retries.
 func setCDN(req *http.Request, cookie string) {
+	req.Header.Set("User-Agent", device.SessionUA)
 	if cookie != "" {
 		req.Header.Set("Cookie", cookie)
 	}
-	// Official renderer multipart: Cookie + Cache-Control (+ Range by caller).
-	// Keep a minimal Accept so some CDNs don't 406; avoid Origin/Referer/heavy UA.
+	// Keep CDN headers lean; Origin/Referer belong to the API requests.
 	req.Header.Set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0")
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("Connection", "keep-alive")
+}
+
+func parseContentRange(cr string) (start, total int64, ok bool) {
+	var end int64
+	if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return 0, 0, false
+	}
+	return start, total, start >= 0 && end >= start && total > end
 }
 
 func probeSize(ctx context.Context, hc *http.Client, dlURL, cookie string) (int64, bool, error) {
@@ -716,8 +745,9 @@ func parseContentRangeTotal(cr string) (int64, bool) {
 }
 
 // fetchPartBuffered matches the opt demo / official-like path:
-//   1) ReadFull entire Range part into memory (conn returns to idle pool ASAP)
-//   2) single WriteAt to disk
+//  1. ReadFull entire Range part into memory (conn returns to idle pool ASAP)
+//  2. single WriteAt to disk
+//
 // Progress is reported as bytes arrive from the network so UI speed is continuous.
 func fetchPartBuffered(ctx context.Context, hc *http.Client, dlURL, cookie string, f *os.File, start, end int64, onByte func(int64)) (int64, error) {
 	want := end - start + 1

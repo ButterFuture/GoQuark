@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -65,17 +64,23 @@ type Result struct {
 	// Windows holds the image of a running process open. CleanupLeftovers
 	// removes it on the next start.
 	PendingCleanup string `json:"pending_cleanup,omitempty"`
+
+	// InstalledVia is "homebrew" for a binary in a Homebrew Cellar: applying
+	// then runs `brew upgrade goquark` instead of replacing the file.
+	InstalledVia string `json:"installed_via,omitempty"`
 }
 
 type ghRelease struct {
-	TagName string `json:"tag_name"`
-	HTMLURL string `json:"html_url"`
-	Body    string `json:"body"`
-	Assets  []struct {
-		Name               string `json:"name"`
-		BrowserDownloadURL string `json:"browser_download_url"`
-		Size               int64  `json:"size"`
-	} `json:"assets"`
+	TagName string    `json:"tag_name"`
+	HTMLURL string    `json:"html_url"`
+	Body    string    `json:"body"`
+	Assets  []ghAsset `json:"assets"`
+}
+
+type ghAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Size               int64  `json:"size"`
 }
 
 // repoPattern matches "owner/name" and nothing else. The repo is interpolated
@@ -186,8 +191,21 @@ func ExpectedAssetName(version string) string {
 	return name
 }
 
-// Check queries GitHub for the latest release and compares to current.
+// Check reports whether a newer release than current exists. It is the
+// passive check (version, status pages, TUI start): a release looked up within
+// the last hour is reused from the local cache instead of asking GitHub again.
 func Check(ctx context.Context, current, repo string) (*Result, error) {
+	return check(ctx, current, repo, false)
+}
+
+// CheckFresh is Check for an explicit user request (goquark update, the TUI's
+// "check for updates", the MCP update tools): it always asks GitHub, with a
+// conditional request so an unchanged release costs no API quota.
+func CheckFresh(ctx context.Context, current, repo string) (*Result, error) {
+	return check(ctx, current, repo, true)
+}
+
+func check(ctx context.Context, current, repo string, force bool) (*Result, error) {
 	if repo == "" {
 		repo = DefaultRepo
 	}
@@ -197,7 +215,7 @@ func Check(ctx context.Context, current, repo string) (*Result, error) {
 	if current == "" {
 		current = "dev"
 	}
-	rel, err := fetchLatest(ctx, repo)
+	rel, err := latestRelease(ctx, repo, force)
 	if err != nil {
 		return nil, err
 	}
@@ -211,6 +229,7 @@ func Check(ctx context.Context, current, repo string) (*Result, error) {
 		CustomRepo: repo != DefaultRepo,
 		Notes:      sanitizeNotes(rel.Body),
 	}
+	res.InstalledVia = installedVia()
 	if Compare(cur, latest) >= 0 {
 		res.UpdateAvailable = false
 		res.Reason = "already up to date"
@@ -246,6 +265,11 @@ func Check(ctx context.Context, current, repo string) (*Result, error) {
 		)
 	default:
 		res.CanApply = true
+	}
+	if res.InstalledVia == InstalledViaHomebrew {
+		// brew fetches and verifies the new version itself.
+		res.CanApply = true
+		res.Reason = "installed with Homebrew: applying runs brew upgrade " + BrewFormula
 	}
 	return res, nil
 }
@@ -332,38 +356,6 @@ func setAuth(req *http.Request) {
 	}
 }
 
-func fetchLatest(ctx context.Context, repo string) (*ghRelease, error) {
-	u, err := requireGitHubURL(fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo))
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", UserAgent)
-	setAuth(req)
-	client := newHTTPClient(30 * time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("github api: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("github api %s: %s", resp.Status, strings.TrimSpace(string(body)))
-	}
-	var rel ghRelease
-	if err := json.Unmarshal(body, &rel); err != nil {
-		return nil, err
-	}
-	if rel.TagName == "" {
-		return nil, fmt.Errorf("no releases found for %s", repo)
-	}
-	return &rel, nil
-}
-
 // ApplyOptions carries opt-ins that must originate from an explicit user
 // action rather than from the environment.
 type ApplyOptions struct {
@@ -385,6 +377,9 @@ func Apply(ctx context.Context, res *Result) error {
 func ApplyWithOptions(ctx context.Context, res *Result, opt ApplyOptions) error {
 	if res == nil || !res.UpdateAvailable {
 		return fmt.Errorf("no update available")
+	}
+	if res.InstalledVia == InstalledViaHomebrew {
+		return applyHomebrew(ctx, res)
 	}
 	if !res.CanApply || res.AssetURL == "" {
 		return fmt.Errorf("%s", res.Reason)

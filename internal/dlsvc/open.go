@@ -31,8 +31,8 @@ func Open(cfgPath string) download.Controller {
 }
 
 // OpenViewer is Open for a process that only shows the downloads: it talks
-// to a running service but does not start one, and otherwise reads
-// downloads.json without ever writing it.
+// to a running service but does not start one, and otherwise reads the
+// download history without ever writing it.
 func OpenViewer(cfgPath string) download.Controller {
 	if !InProcess() {
 		c := newClient(cfgPath, false)

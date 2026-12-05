@@ -25,6 +25,7 @@ func ensureDemoDevice(cfg *config.Config, nameOverride string) error {
 	}
 	want := config.Device{
 		MachineID:  mid,
+		UCGUID:     mid,
 		DeviceName: name,
 		Model:      id,
 		OSVersion:  demobuild.FakeOSVersion(seed),
@@ -34,6 +35,7 @@ func ensureDemoDevice(cfg *config.Config, nameOverride string) error {
 	}
 	if cfg.HasDevice() &&
 		cfg.Device.MachineID == want.MachineID &&
+		cfg.Device.UCGUID == want.UCGUID &&
 		cfg.Device.DeviceName == want.DeviceName &&
 		cfg.Device.Model == want.Model {
 		return nil
