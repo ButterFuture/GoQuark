@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ButterFuture/GoQuark/internal/client"
@@ -25,6 +27,7 @@ const (
 	StatusFinalizing Status = "finalizing" // bytes complete; flushing/closing file
 	StatusPausing    Status = "pausing"    // pause requested; waiting for workers (non-blocking UI)
 	StatusPaused     Status = "paused"
+	StatusRetrying   Status = "retrying" // transient failure; waiting out the backoff before another attempt
 	StatusDone       Status = "done"
 	StatusError      Status = "error"
 	StatusCancel     Status = "cancelled"
@@ -109,6 +112,55 @@ const (
 	defaultMaxLive = 3
 	maxLiveCap     = 10
 )
+
+// Auto-retry tuning for failed downloads (see run): a transient failure gets
+// up to maxAutoRetries further attempts, waiting retryBackoffSteps[n-1]
+// before attempt n. Variables so tests can shrink the timings.
+var (
+	maxAutoRetries    = 3
+	retryBackoffSteps = []time.Duration{5 * time.Second, 15 * time.Second, 45 * time.Second}
+)
+
+// retryBackoff returns the wait before auto-retry n (1-based).
+func retryBackoff(n int) time.Duration {
+	if n < 1 {
+		return 0
+	}
+	if n > len(retryBackoffSteps) {
+		n = len(retryBackoffSteps)
+	}
+	return retryBackoffSteps[n-1]
+}
+
+// retryableErr classifies a download failure for the auto-retry loop. Auth
+// problems, vanished files and disk trouble need the user and are permanent;
+// network hiccups, rate limits and server errors are worth another attempt.
+func retryableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if client.IsAuthError(err) {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ENOSPC, syscall.EROFS, syscall.EACCES, syscall.EISDIR, syscall.ENOENT:
+			return false
+		}
+		return true // ECONNRESET, ETIMEDOUT, EPIPE … transient
+	}
+	s := strings.ToLower(err.Error())
+	for _, permanent := range []string{
+		"no space left", "permission denied", "read-only file system",
+		"status 404", "not found", "no such file",
+	} {
+		if strings.Contains(s, permanent) {
+			return false
+		}
+	}
+	return true
+}
 
 // Manager tracks concurrent downloads for TUI + CLI.
 type Manager struct {
@@ -459,6 +511,68 @@ func (m *Manager) run(cl *client.Client, t *Task, resume bool) {
 		}
 	}
 
+	// Auto-retry transient failures with backoff. A download can die on a
+	// network blip, a rate limit or a server hiccup; instead of leaving the
+	// task in the error list for a manual retry, give it a few more attempts
+	// on a freshly resolved link. Permanent errors (auth, file gone, disk
+	// full) and user pauses/cancels fail as before. The task shows as
+	// "retrying" while it waits; every attempt resumes from the part map, so
+	// no bytes are lost between tries.
+	autoRetries := 0
+	for err != nil && ctx.Err() == nil && autoRetries < maxAutoRetries && retryableErr(err) {
+		autoRetries++
+		wait := retryBackoff(autoRetries)
+		m.mu.Lock()
+		t.Status = StatusRetrying
+		t.Speed = 0
+		t.Error = fmt.Sprintf("下载失败，自动重试 %d/%d，%s 后继续", autoRetries, maxAutoRetries, wait)
+		m.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			// Paused or cancelled while waiting: leave the status to the
+			// handlers below (pauseMany already marked it Pausing).
+			break
+		}
+		// Fresh link for every retry: the old one may be what failed.
+		if fid != "" && resolve != nil {
+			if u, _, rerr := resolve(fid); rerr == nil && u != "" {
+				urlStr = u
+				m.mu.Lock()
+				t.URL = u
+				m.mu.Unlock()
+			}
+		}
+		m.mu.Lock()
+		t.Status = StatusRunning
+		t.Error = ""
+		m.mu.Unlock()
+		err = fetch(ctx, cl, urlStr, dest, Options{
+			Resume: true,
+			OnProgress: func(done, total int64, speed float64) {
+				t.doneAt.Store(done)
+				m.mu.Lock()
+				t.Done = done
+				t.Total = total
+				t.Speed = speed
+				if t.Status == StatusRunning && total > 0 && done >= total {
+					t.Status = StatusFinalizing
+					t.Speed = 0
+				}
+				m.mu.Unlock()
+			},
+		})
+	}
+	if err != nil && autoRetries > 0 && ctx.Err() == nil {
+		// Surface that the task already tried on its own, so the error is
+		// not mistaken for a first-attempt failure needing manual action.
+		err = fmt.Errorf("自动重试 %d 次后仍失败: %w", autoRetries, err)
+	}
+
 	// accumulate this run's active time before status finalization
 	m.mu.Lock()
 	if !t.StartedAt.IsZero() {
@@ -599,7 +713,7 @@ func (m *Manager) pauseMany(ids map[string]bool, wait bool) int {
 	var active []*Task
 	for _, t := range m.tasks {
 		switch t.Status {
-		case StatusRunning, StatusQueued, StatusFinalizing:
+		case StatusRunning, StatusQueued, StatusFinalizing, StatusRetrying:
 			// ok to pause
 		default:
 			continue
@@ -681,11 +795,11 @@ func (m *Manager) cancelMany(ids map[string]bool, wait bool) int {
 	n := 0
 	for _, t := range m.tasks {
 		switch t.Status {
-		case StatusRunning, StatusQueued, StatusFinalizing, StatusPaused, StatusError:
+		case StatusRunning, StatusQueued, StatusFinalizing, StatusRetrying, StatusPaused, StatusError:
 			if ids != nil && !ids[t.ID] {
 				continue
 			}
-			if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing {
+			if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusRetrying || t.Status == StatusPausing {
 				if t.cancel != nil {
 					t.cancel()
 				}
@@ -880,7 +994,7 @@ func (m *Manager) ClearQuitResumeFlags() {
 // isActiveGroup: still "in progress" section (top of download center).
 func isActiveGroup(s Status) bool {
 	switch s {
-	case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing, StatusPaused, StatusError:
+	case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing, StatusRetrying, StatusPaused, StatusError:
 		return true
 	default:
 		return false
@@ -984,7 +1098,7 @@ func (m *Manager) LoadPersisted() ([]PersistTask, error) {
 		// incomplete that was running at crash → treat as quit-pause (offer resume)
 		autoQuit := it.AutoPausedByQuit
 		switch st {
-		case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing:
+		case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing, StatusRetrying:
 			st = StatusPaused
 			autoQuit = true // abrupt exit / old build without flag
 		case StatusDone, StatusCancel, StatusPaused, StatusError:
