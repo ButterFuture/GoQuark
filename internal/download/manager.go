@@ -487,7 +487,7 @@ func (m *Manager) run(cl *client.Client, t *Task, resume bool) {
 			m.mu.Unlock()
 		},
 	})
-	if err != nil && ctx.Err() == nil && fid != "" && resolve != nil {
+	if err != nil && ctx.Err() == nil && retryableErr(err) && fid != "" && resolve != nil {
 		if u, _, rerr := resolve(fid); rerr == nil && u != "" && u != urlStr {
 			urlStr = u
 			m.mu.Lock()
@@ -606,7 +606,11 @@ func (m *Manager) run(cl *client.Client, t *Task, resume bool) {
 				t.Status = StatusPaused
 			} else if t.Status != StatusPaused {
 				t.Status = StatusCancel
-				t.Error = "cancelled"
+				// keep a more informative message (e.g. cancelMany's
+				// "cancelled by user") if one was already set
+				if t.Error == "" {
+					t.Error = "cancelled"
+				}
 			}
 			m.mu.Unlock()
 			// async persist so UI keeps spinning
@@ -907,7 +911,7 @@ func (m *Manager) LiveCount() (live, queued, limit int) {
 	m.mu.RLock()
 	for _, t := range m.tasks {
 		switch t.Status {
-		case StatusRunning, StatusFinalizing:
+		case StatusRunning, StatusFinalizing, StatusRetrying:
 			live++
 		case StatusQueued:
 			queued++
@@ -926,7 +930,7 @@ func (m *Manager) ActiveCount() int {
 	defer m.mu.RUnlock()
 	n := 0
 	for _, t := range m.tasks {
-		if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing {
+		if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing || t.Status == StatusRetrying {
 			n++
 		}
 	}
@@ -1027,7 +1031,7 @@ func (m *Manager) List() []Snapshot {
 	for _, t := range m.tasks {
 		s := snap(t)
 		// live progress for running tasks
-		if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing {
+		if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing || t.Status == StatusRetrying {
 			s.Done = t.doneAt.Load()
 			if s.Total > 0 {
 				s.Percent = float64(s.Done) * 100 / float64(s.Total)
@@ -1210,10 +1214,11 @@ func (m *Manager) busyAtLocked(dest string) *Task {
 
 // holdsDest is true while a task is still writing its file or is about to.
 // StatusPaused is deliberately absent: a paused task keeps its part file so it
-// can resume, but the user is allowed to replace it.
+// can resume, but the user is allowed to replace it. StatusRetrying counts:
+// the task holds a live slot and its next attempt writes the same file.
 func holdsDest(s Status) bool {
 	switch s {
-	case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing:
+	case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing, StatusRetrying:
 		return true
 	default:
 		return false
@@ -1230,7 +1235,7 @@ func snapOf(t *Task) *Snapshot {
 
 func rankStatus(s Status) int {
 	switch s {
-	case StatusRunning:
+	case StatusRunning, StatusRetrying:
 		return 5
 	case StatusFinalizing:
 		return 5
@@ -1324,8 +1329,9 @@ func (m *Manager) RemoveID(id string) bool {
 	for _, t := range m.tasks {
 		if t.ID == id {
 			found = true
-			// stop if still running
-			if t.cancel != nil && (t.Status == StatusRunning || t.Status == StatusQueued) {
+			// stop if still running or waiting out a retry backoff —
+			// otherwise the orphan keeps writing the file invisibly
+			if t.cancel != nil && (t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusRetrying) {
 				t.cancel()
 			}
 			continue
@@ -1604,7 +1610,7 @@ func snap(t *Task) Snapshot {
 
 	// ETA from current speed (preferred) or average speed from elapsed
 	// Finalizing = bytes done; no remaining ETA.
-	if t.Status == StatusRunning || t.Status == StatusQueued {
+	if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusRetrying {
 		remain := t.Total - t.Done
 		if remain < 0 {
 			remain = 0

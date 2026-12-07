@@ -187,6 +187,58 @@ func TestRetryableErrClassification(t *testing.T) {
 	}
 }
 
+// A retrying task holds a live slot and its file: it must count as active
+// (idle-exit, --watch, Info.Active), hold its dest against a re-enqueue, and
+// be stopped by RemoveID instead of orphaning.
+func TestRetryingCountsAsActive(t *testing.T) {
+	oldSteps, oldMax := retryBackoffSteps, maxAutoRetries
+	retryBackoffSteps = []time.Duration{5 * time.Second, 5 * time.Second, 5 * time.Second}
+	maxAutoRetries = 3
+	t.Cleanup(func() { retryBackoffSteps, maxAutoRetries = oldSteps, oldMax })
+
+	m := newTestManager(t)
+	dest := filepath.Join(t.TempDir(), "a.bin")
+	m.ResolveURL = func(string) (string, int64, error) {
+		return "https://cdn.example/stable", 100, nil
+	}
+	calls := 0
+	m.fetch = func(_ context.Context, _ *client.Client, _ string, _ string, opt Options) error {
+		calls++
+		opt.OnProgress(10, 100, 1<<20)
+		return errors.New("read body: connection reset by peer")
+	}
+	task, err := m.EnqueueEx(EnqueueOpts{Name: "a.bin", Dest: dest, FID: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && statusOf(m, task.ID) != "retrying" {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := statusOf(m, task.ID); st != "retrying" {
+		t.Fatalf("status = %q, want retrying", st)
+	}
+	if n := m.ActiveCount(); n != 1 {
+		t.Errorf("ActiveCount = %d, want 1 while retrying", n)
+	}
+	live, _, _ := m.LiveCount()
+	if live != 1 {
+		t.Errorf("LiveCount live = %d, want 1 while retrying", live)
+	}
+	// same dest must be refused while the retrying task owns it
+	if _, err := m.EnqueueEx(EnqueueOpts{Name: "a.bin", Dest: dest, FID: "y"}); err == nil {
+		t.Error("re-enqueue to the same dest was accepted while retrying")
+	}
+	// removal must cancel the orphan: no further attempts after the backoff
+	// would have fired (backoff is 5 s; wait past it).
+	m.RemoveID(task.ID)
+	at := calls
+	time.Sleep(6 * time.Second)
+	if calls != at {
+		t.Errorf("fetch calls grew %d -> %d after RemoveID: orphan kept retrying", at, calls)
+	}
+}
+
 func waitStatus(t *testing.T, m *Manager, id, want string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
