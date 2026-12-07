@@ -520,9 +520,16 @@ func (m *Manager) run(cl *client.Client, t *Task, resume bool) {
 	// no bytes are lost between tries.
 	autoRetries := 0
 	for err != nil && ctx.Err() == nil && autoRetries < maxAutoRetries && retryableErr(err) {
-		autoRetries++
-		wait := retryBackoff(autoRetries)
+		wait := retryBackoff(autoRetries + 1)
 		m.mu.Lock()
+		if ctx.Err() != nil {
+			// A pause/cancel raced into this iteration (it may have landed
+			// between the loop-condition check and here): do not overwrite
+			// the status — pauseMany and the handlers below own it.
+			m.mu.Unlock()
+			break
+		}
+		autoRetries++
 		t.Status = StatusRetrying
 		t.Speed = 0
 		t.Error = fmt.Sprintf("下载失败，自动重试 %d/%d，%s 后继续", autoRetries, maxAutoRetries, wait)
@@ -548,6 +555,11 @@ func (m *Manager) run(cl *client.Client, t *Task, resume bool) {
 			}
 		}
 		m.mu.Lock()
+		if ctx.Err() != nil {
+			// Same race as above, after the resolve round-trip.
+			m.mu.Unlock()
+			break
+		}
 		t.Status = StatusRunning
 		t.Error = ""
 		m.mu.Unlock()
