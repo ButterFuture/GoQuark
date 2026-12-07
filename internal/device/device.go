@@ -39,7 +39,7 @@ const ClientVersion = "3.24.0"
 const useRealDeviceName = false
 
 // SessionUA is shared by API, login and CDN requests.
-const SessionUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_information_ch"
+const SessionUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.24.0 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_information_ch"
 
 // SetBrowserHeaders describes the macOS renderer making a JSON fetch.
 func SetBrowserHeaders(req *http.Request) {
