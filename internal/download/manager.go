@@ -110,6 +110,16 @@ const (
 	maxLiveCap     = 10
 )
 
+// Stale-link auto-refresh tuning (see run): a link whose reported speed stays
+// under stallThreshold for stallHold is cancelled and re-resolved, up to
+// maxStallFixes times per run. Variables so tests can shrink the timings.
+var (
+	stallThreshold = float64(3 << 20) // 3 MB/s
+	stallHold      = 30 * time.Second
+	stallGrace     = 10 * time.Second
+	maxStallFixes  = 5
+)
+
 // Manager tracks concurrent downloads for TUI + CLI.
 type Manager struct {
 	mu        sync.RWMutex
@@ -417,25 +427,76 @@ func (m *Manager) run(cl *client.Client, t *Task, resume bool) {
 		return
 	}
 
-	// try download; on failure refresh CDN URL once and retry (common for small files)
-	err := fetch(ctx, cl, urlStr, dest, Options{
-		Resume: resume,
-		OnProgress: func(done, total int64, speed float64) {
-			t.doneAt.Store(done)
+	// Download with stale-link auto-refresh. A CDN link can go stale during a
+	// long task: the edge keeps the connection but throttles it to a crawl
+	// (observed: links hours old pinned under 1 MB/s while fresh links ran at
+	// full speed). If the reported speed stays below the threshold for the
+	// hold period, cancel this attempt, resolve a fresh link and resume from
+	// the part map. Bounded so a genuinely slow link cannot loop forever; the
+	// failure-retry below still covers hard errors. Tuning vars live at package
+	// level so tests can shrink the timings.
+	stallFixes := 0
+	stallExhausted := false
+	var err error
+	for {
+		fetchCtx, fetchCancel := context.WithCancel(ctx)
+		fetchStart := time.Now()
+		lowSince := time.Time{}
+		stalled := false
+		err = fetch(fetchCtx, cl, urlStr, dest, Options{
+			Resume: resume || stallFixes > 0,
+			OnProgress: func(done, total int64, speed float64) {
+				t.doneAt.Store(done)
+				m.mu.Lock()
+				t.Done = done
+				t.Total = total
+				t.Speed = speed
+				// When bytes hit 100% but File() has not returned, we are flushing/closing.
+				// Surface that so TUI can show spinner instead of stuck "下载中 100%".
+				if t.Status == StatusRunning && total > 0 && done >= total {
+					t.Status = StatusFinalizing
+					t.Speed = 0
+				}
+				// Stale-link detection: mid-download, a reported speed below the
+				// threshold held for stallHold (or a full stall after progress
+				// started) means this CDN link is no longer worth keeping.
+				if !stalled && t.Status == StatusRunning && total > 0 && done < total &&
+					time.Since(fetchStart) > stallGrace {
+					now := time.Now()
+					if speed < stallThreshold && (speed > 0 || done > 0) {
+						if lowSince.IsZero() {
+							lowSince = now
+						} else if now.Sub(lowSince) >= stallHold {
+							stalled = true
+							fetchCancel()
+						}
+					} else {
+						lowSince = time.Time{}
+					}
+				}
+				m.mu.Unlock()
+			},
+		})
+		fetchCancel()
+		if !stalled || ctx.Err() != nil || fid == "" || resolve == nil {
+			break
+		}
+		if stallFixes >= maxStallFixes {
+			stallExhausted = true
+			break
+		}
+		stallFixes++
+		if u, _, rerr := resolve(fid); rerr == nil && u != "" {
+			urlStr = u
 			m.mu.Lock()
-			t.Done = done
-			t.Total = total
-			t.Speed = speed
-			// When bytes hit 100% but File() has not returned, we are flushing/closing.
-			// Surface that so TUI can show spinner instead of stuck "下载中 100%".
-			if t.Status == StatusRunning && total > 0 && done >= total {
-				t.Status = StatusFinalizing
-				t.Speed = 0
-			}
+			t.URL = u
 			m.mu.Unlock()
-		},
-	})
-	if err != nil && ctx.Err() == nil && fid != "" && resolve != nil {
+		}
+	}
+	if stallExhausted && err != nil {
+		err = fmt.Errorf("CDN link stayed slow after %d auto-refreshes", stallFixes)
+	}
+	if err != nil && ctx.Err() == nil && !stallExhausted && fid != "" && resolve != nil {
 		if u, _, rerr := resolve(fid); rerr == nil && u != "" && u != urlStr {
 			urlStr = u
 			m.mu.Lock()
