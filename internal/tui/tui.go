@@ -1766,7 +1766,7 @@ func (m model) downloadMenuItems() []menuEntry {
 		}
 	} else if r != nil {
 		switch r.tasks[0].Status {
-		case download.StatusRunning, download.StatusQueued, download.StatusFinalizing:
+		case download.StatusRunning, download.StatusQueued, download.StatusFinalizing, download.StatusRetrying:
 			items = append(items, menuEntry{id: "dl_pause", label: "暂停此任务"})
 			items = append(items, menuEntry{id: "dl_cancel", label: "取消此任务"})
 		case download.StatusPausing:
@@ -2391,7 +2391,7 @@ func planDownloads(ctx context.Context, cl *client.Client, mgr download.Controll
 				}
 			} else {
 				switch existing.Status {
-				case download.StatusRunning, download.StatusQueued, download.StatusFinalizing, download.StatusPausing:
+				case download.StatusRunning, download.StatusQueued, download.StatusFinalizing, download.StatusPausing, download.StatusRetrying:
 					focusID = existing.ID
 					notes = append(notes, fmt.Sprintf("「%s」已在下载中", name))
 					continue
@@ -2643,7 +2643,7 @@ func (m model) viewDownloads() string {
 		for _, s := range r.tasks {
 			files++
 			switch s.Status {
-			case download.StatusRunning, download.StatusFinalizing:
+			case download.StatusRunning, download.StatusFinalizing, download.StatusRetrying:
 				runningN++
 			case download.StatusQueued:
 				queuedN++
@@ -2689,7 +2689,7 @@ func progressBar(filled, total int, st download.Status, bg string) string {
 	switch st {
 	case download.StatusDone:
 		fillFG = "42" // green
-	case download.StatusPaused, download.StatusPausing:
+	case download.StatusPaused, download.StatusPausing, download.StatusRetrying:
 		fillFG = "214" // orange
 	case download.StatusError:
 		fillFG = "196" // red
@@ -2774,7 +2774,7 @@ func (m model) renderDownloadItem(s download.Snapshot, focused bool, dlRoot stri
 	pct := ""
 	if s.Total > 0 {
 		pct = fmt.Sprintf("  %.1f%%", s.Percent)
-	} else if s.Status == download.StatusRunning {
+	} else if s.Status == download.StatusRunning || s.Status == download.StatusRetrying {
 		pct = "  …"
 	}
 	size := ""
@@ -2783,10 +2783,10 @@ func (m model) renderDownloadItem(s download.Snapshot, focused bool, dlRoot stri
 	}
 	// elapsed + ETA
 	timeInfo := ""
-	if s.Elapsed > 0 || s.Status == download.StatusRunning || s.Status == download.StatusDone {
+	if s.Elapsed > 0 || s.Status == download.StatusRunning || s.Status == download.StatusRetrying || s.Status == download.StatusDone {
 		el := download.FormatDuration(s.Elapsed)
 		switch s.Status {
-		case download.StatusRunning, download.StatusQueued:
+		case download.StatusRunning, download.StatusQueued, download.StatusRetrying:
 			if s.HasETA {
 				timeInfo = fmt.Sprintf("  已用 %s · 剩余 %s", el, download.FormatDuration(s.ETA))
 			} else if s.Elapsed > 0 {

@@ -536,7 +536,7 @@ func Run(version string) error {
 			if activeOnly {
 				switch t.Status {
 				case download.StatusQueued, download.StatusRunning, download.StatusPaused,
-					download.StatusPausing, download.StatusFinalizing:
+					download.StatusPausing, download.StatusFinalizing, download.StatusRetrying:
 					// keep
 				default:
 					continue
