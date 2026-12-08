@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -337,7 +338,7 @@ func Run(version string) error {
 	// ---- browse ----
 
 	s.AddTool(mcp.NewTool("goquark_ls",
-		mcp.WithDescription("List a drive directory. Returns {path,fid,list,count}. Use path like / or /docs."),
+		mcp.WithDescription("List a drive directory, one page at a time. Returns {path,fid,list,count,total}: count is this page, total the whole directory; ask for the next page while page*size < total. Use path like / or /docs."),
 		mcp.WithString("path", mcp.Description("Remote path, default /"), mcp.DefaultString("/")),
 		mcp.WithNumber("page", mcp.Description("Page number (1-based), default 1"), mcp.DefaultNumber(1)),
 		mcp.WithNumber("size", mcp.Description("Page size (1-200), default 100"), mcp.DefaultNumber(100)),
@@ -373,7 +374,7 @@ func Run(version string) error {
 				"note": "path is a file; use goquark_stat for metadata",
 			})
 		}
-		entries, err := api.ListDir(c, fid, page, size)
+		entries, total, err := api.ListDirPage(c, fid, page, size)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -384,6 +385,7 @@ func Run(version string) error {
 			"page":  page,
 			"size":  size,
 			"count": len(entries),
+			"total": total,
 			"list":  entries,
 		})
 	})
@@ -526,7 +528,7 @@ func Run(version string) error {
 	})
 
 	s.AddTool(mcp.NewTool("goquark_downloads",
-		mcp.WithDescription("List download tasks (queue + history): id, name, status, percent, speed, error, dest."),
+		mcp.WithDescription("List download tasks (queue + history): id, name, status, percent, speed, error, dest. A failed task that is being retried by itself stays queued and carries note (which retry, and why the last attempt failed) and retry_at (when the next attempt is due)."),
 		mcp.WithBoolean("active_only", mcp.Description("If true, only queued/running/paused tasks"), mcp.DefaultBool(false)),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		activeOnly := argBool(req, "active_only", false)
@@ -536,13 +538,13 @@ func Run(version string) error {
 			if activeOnly {
 				switch t.Status {
 				case download.StatusQueued, download.StatusRunning, download.StatusPaused,
-					download.StatusPausing, download.StatusFinalizing, download.StatusRetrying:
+					download.StatusPausing, download.StatusFinalizing:
 					// keep
 				default:
 					continue
 				}
 			}
-			items = append(items, map[string]any{
+			item := map[string]any{
 				"id":      t.ID,
 				"name":    t.Name,
 				"status":  string(t.Status),
@@ -553,7 +555,14 @@ func Run(version string) error {
 				"error":   t.Error,
 				"dest":    t.Dest,
 				"fid":     t.FID,
-			})
+			}
+			if t.Note != "" {
+				item["note"] = t.Note
+			}
+			if !t.RetryAt.IsZero() {
+				item["retry_at"] = t.RetryAt.Format(time.RFC3339)
+			}
+			items = append(items, item)
 		}
 		live, queued, limit := mgr.LiveCount()
 		return textJSON(map[string]any{
@@ -566,7 +575,8 @@ func Run(version string) error {
 	})
 
 	s.AddTool(mcp.NewTool("goquark_download_settings",
-		mcp.WithDescription("Read or change download settings. max_downloads: how many files download at once (the rest queue); with a value (1-10, 0 = default 3) it applies at once to the running queue and, unless persist=false, is saved to config.json so the TUI and CLI use it too. tui_quit: what quitting the TUI does to running downloads — ask (the default: the TUI asks, offering to remember), pause, or background (the download service finishes them); always saved to config.json. concurrency: how many parts of one file download at once, 1-12 for any account; 0 = by membership (4 ordinary, 12 member); saved to config.json and used by files that start afterwards. Without arguments, reports all three and how many files are downloading and queued."),
+		mcp.WithDescription("Read or change download settings. max_downloads: how many files download at once (the rest queue); with a value (1-10, 0 = default 3) it applies at once to the running queue and, unless persist=false, is saved to config.json so the TUI and CLI use it too. tui_quit: what quitting the TUI does to running downloads — ask (the default: the TUI asks, offering to remember), pause, or background (the download service finishes them); always saved to config.json. concurrency: how many parts of one file download at once, 1-12 for any account; 0 = by membership (4 ordinary, 12 member); saved to config.json and used by files that start afterwards. retries: how many times a failed download is tried again by itself (it waits 10 s, 30 s, then 90 s as a queued task, holding no download slot); 1-10, 0 = default 3, negative = off; saved to config.json and applied at once. Errors another attempt cannot cure (login expired, the drive refuses the file, local disk errors) are not retried. Without arguments, reports all four and how many files are downloading and queued."),
+		mcp.WithNumber("retries", mcp.Description("Automatic retries of a failed download, 1-10; 0 = default 3, negative = off. Omit to only read it.")),
 		mcp.WithNumber("concurrency", mcp.Description("Parts of one file downloaded at once, 1-12; 0 = by membership (4 ordinary, 12 member). Omit to only read it.")),
 		mcp.WithNumber("max_downloads", mcp.Description("Files to download at once, 1-10; 0 restores the default (3). Omit to only read the settings.")),
 		mcp.WithString("tui_quit", mcp.Description("ask | pause | background: what quitting the TUI does to running downloads. Omit to only read it.")),
@@ -632,14 +642,38 @@ func Run(version string) error {
 			// The download service reads the config when it rebinds.
 			mgr.ReloadSession()
 		}
+		// A negative value is a setting here (off), so "not given" cannot be -1.
+		if want := argInt(req, "retries", math.MinInt); want != math.MinInt {
+			if want > download.MaxAutoRetries {
+				return mcp.NewToolResultError(fmt.Sprintf("retries must be at most %d (0 = default, negative = off)", download.MaxAutoRetries)), nil
+			}
+			if want < 0 {
+				want = -1
+			}
+			fresh, err := config.Load(cfg.Path())
+			if err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("could not read config: %v", err)), nil
+			}
+			fresh.DownloadRetries = want
+			if err := fresh.Save(); err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("could not save config: %v", err)), nil
+			}
+			cfg.DownloadRetries = want
+			// The download service reads the config when it rebinds.
+			mgr.ReloadSession()
+		}
 		tuiQuit := "ask"
 		concurrency := cfg.Concurrency
+		retries := cfg.DownloadRetries
 		if fresh, err := config.Load(cfg.Path()); err == nil {
 			if fresh.TUIQuitDownloads != "" {
 				tuiQuit = fresh.TUIQuitDownloads
 			}
 			concurrency = fresh.Concurrency
+			retries = fresh.DownloadRetries
 		}
+		// The number in force: 0 means failed downloads are not retried.
+		out["retries"] = download.EffectiveRetries(retries)
 		out["tui_quit"] = tuiQuit
 		out["concurrency"] = concurrency
 		if concurrency == 0 {
@@ -857,42 +891,19 @@ func resolveRemote(c *client.Client, remote string) (map[string]any, error) {
 
 	// Path form
 	if strings.HasPrefix(remote, "/") {
-		fid, isDir, err := api.ResolvePath(c, remote)
+		e, err := api.ResolveEntry(c, remote)
 		if err != nil {
 			return nil, err
-		}
-		name := filepath.Base(remote)
-		if name == "/" || name == "." {
-			name = ""
 		}
 		out := map[string]any{
 			"input": remote,
 			"path":  remote,
-			"fid":   fid,
-			"dir":   isDir,
-			"name":  name,
+			"fid":   e.FID,
+			"dir":   e.Dir,
+			"name":  e.Name,
 		}
-		if !isDir {
-			// try list parent for size
-			parent := filepath.Dir(remote)
-			if parent == "" {
-				parent = "/"
-			}
-			pfid, pdir, err := api.ResolvePath(c, parent)
-			if err == nil && pdir {
-				entries, err := api.ListDir(c, pfid, 1, 200)
-				if err == nil {
-					base := filepath.Base(remote)
-					for _, e := range entries {
-						if e.Name == base || e.FID == fid {
-							out["name"] = e.Name
-							out["size"] = e.Size
-							out["dir"] = e.Dir
-							break
-						}
-					}
-				}
-			}
+		if !e.Dir {
+			out["size"] = e.Size
 		}
 		return out, nil
 	}

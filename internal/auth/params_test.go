@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"github.com/ButterFuture/GoQuark/internal/device"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -29,8 +30,15 @@ func TestUOPParamsAndSessionExchangeHaveSeparateScopes(t *testing.T) {
 				t.Errorf("%s: %s=%q, want %q", r.URL.Path, key, q.Get(key), want)
 			}
 		}
-		if r.Referer() != "https://pan.quark.cn" || r.Header.Get("Origin") != "https://pan.quark.cn" {
-			t.Error("login request lost the PC origin/referrer")
+		for key, want := range map[string]string{
+			"User-Agent": device.SessionUA, "Origin": "https://pan.quark.cn", "Referer": "https://pan.quark.cn",
+			"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+			"Accept-Language": "zh-CN,zh;q=0.9", "Accept-Encoding": "gzip, deflate, br",
+			"Sec-CH-UA": `"Not:A-Brand";v="99", "Chromium";v="112"`, "Sec-CH-UA-Mobile": "?0", "Sec-CH-UA-Platform": `"macOS"`,
+		} {
+			if got := r.Header.Get(key); got != want {
+				t.Errorf("%s: %s=%q, want %q", r.URL.Path, key, got, want)
+			}
 		}
 		if q.Has("mi") || q.Has("ve") || q.Has("guid") {
 			t.Error("login window request gained business-window parameters")

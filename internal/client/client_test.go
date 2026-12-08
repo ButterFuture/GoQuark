@@ -27,9 +27,11 @@ func TestAPIIdentityAndQueryOverrides(t *testing.T) {
 	c := New(cfg)
 	c.api.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		for k, want := range map[string]string{
-			"User-Agent": device.SessionUA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+			"User-Agent": device.SessionUA, "Accept-Language": "zh-CN,zh;q=0.9",
+			"Accept-Encoding":    "gzip, deflate, br",
+			"Sec-CH-UA":          `"Not:A-Brand";v="99", "Chromium";v="112"`,
 			"Sec-CH-UA-Platform": `"macOS"`, "Sec-CH-UA-Mobile": "?0",
-			"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+			"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty", "Sec-Fetch-Site": "cross-site",
 			"Origin": PanDomain, "Referer": PanDomain,
 		} {
 			if got := r.Header.Get(k); got != want {
@@ -52,13 +54,6 @@ func TestAPIIdentityAndQueryOverrides(t *testing.T) {
 			}
 		} else if q.Has("mi") {
 			t.Error("ordinary API request gained an unsolicited nickname")
-		}
-		wantSite := "same-site"
-		if r.URL.Hostname() == "pan.quark.cn" {
-			wantSite = "same-origin"
-		}
-		if got := r.Header.Get("Sec-Fetch-Site"); got != wantSite {
-			t.Errorf("fetch site=%s", got)
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0}`))}, nil
 	})

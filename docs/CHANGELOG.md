@@ -10,6 +10,37 @@ is kept for changes that break existing setups.
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-08
+
+### Added
+- A failed download is retried by itself, 3 times, after 10 s, 30 s and
+  90 s. While it waits it is back in the queue and holds no download slot,
+  so the files behind it keep downloading; the download center shows which
+  retry it is and when the next one starts. An expired login, a file the
+  drive refuses and local disk errors are not retried. `download_retries`
+  in `config.json` sets the number (1 to 10, negative = off), and so does
+  `retries` of the MCP tool `goquark_download_settings`. Thanks to
+  @panwaishan for the idea and the first implementation (#6)
+
+### Fixed
+- Large files download again. They failed with "download file size limit"
+  (code 23018) while small files still worked. Thanks to @panwaishan for
+  tracking it down (#4)
+- `goquark ls --json` reports `updated_at` (Unix seconds); it was always 0
+- A path is found wherever it sits in its folder. Only the first 200 entries
+  of each folder were searched, so `ls`, `download` and the MCP tools
+  answered "path not found" for the rest
+- `goquark ls` and the TUI list the whole folder; they stopped at 100 and
+  500 entries
+- MCP `goquark_ls` reports `total`, so an agent can tell whether there are
+  more pages
+- MCP `goquark_stat` reports the size of a file on Windows too
+
+### Changed
+- Requests follow the PC client more closely: User-Agent, request headers,
+  TLS and HTTP/2 connection setup
+- Building from source needs Go 1.27
+
 ## [1.3.0] — 2026-12-05
 
 ### Added
@@ -111,15 +142,6 @@ is kept for changes that break existing setups.
 - CLI and MCP device displays omit `login_ut` and `wsguid`. They are values
   supplied by a security component; showing the device profile no longer
   returns them along with the ordinary local identifiers
-
-### Notes
-- Quark's encrypted login device id is still supplied by its security
-  component, which GoQuark does not implement. `device.login_ut`, if set
-  to such a value, is forwarded by both login methods; WeChat carries it
-  on the login page, authorize request and redirect URI. Without one, app
-  login uses the stable GUID fallback and WeChat omits the encrypted id.
-  The remaining differences are recorded in
-  [PC client compatibility](CLIENT_COMPATIBILITY.md)
 
 ## [1.2.0] — 2026-10-28
 

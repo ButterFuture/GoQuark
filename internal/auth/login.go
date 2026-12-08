@@ -33,7 +33,7 @@ const (
 
 // Cookie jars belong to each login attempt; the connection pool can be shared.
 // In particular MCP polling must not open a fresh pool every two seconds.
-var loginTransport = client.NewBrowserTransport(false)
+var loginTransport = client.NewBrowserTransport()
 
 // LoginResult is returned after a successful QR login.
 type LoginResult struct {
@@ -251,8 +251,6 @@ func baseParams(cfg *config.Config) url.Values {
 func setHeaders(req *http.Request, cfg *config.Config) {
 	device.SetBrowserHeaders(req)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Referer", "https://pan.quark.cn")
-	req.Header.Set("Origin", "https://pan.quark.cn")
 }
 
 func getToken(hc *http.Client, cfg *config.Config) (string, error) {

@@ -141,7 +141,7 @@ func dlLevel(list []download.Snapshot, path []dlCrumb, places dlPlaces) []dlRow 
 // is over last.
 func dlRank(st download.Status) int {
 	switch st {
-	case download.StatusRunning, download.StatusFinalizing, download.StatusRetrying:
+	case download.StatusRunning, download.StatusFinalizing:
 		return 0
 	case download.StatusError:
 		return 1
@@ -287,7 +287,7 @@ func aggregate(tasks []download.Snapshot) dlAgg {
 		a.total += s.Total
 		a.done += done
 		switch s.Status {
-		case download.StatusRunning, download.StatusQueued, download.StatusFinalizing, download.StatusRetrying:
+		case download.StatusRunning, download.StatusQueued, download.StatusFinalizing:
 			a.speed += s.Speed
 			if s.Total > done {
 				remain += s.Total - done
@@ -295,7 +295,7 @@ func aggregate(tasks []download.Snapshot) dlAgg {
 		}
 	}
 	switch {
-	case count[download.StatusRunning]+count[download.StatusFinalizing]+count[download.StatusRetrying] > 0:
+	case count[download.StatusRunning]+count[download.StatusFinalizing] > 0:
 		a.status = download.StatusRunning
 	case count[download.StatusPausing] > 0:
 		a.status = download.StatusPausing
@@ -504,8 +504,6 @@ func dlStatusLabel(st download.Status) (label, fg string) {
 		return "收尾中", "213"
 	case download.StatusPausing:
 		return "暂停中", "214"
-	case download.StatusRetrying:
-		return "重试中", "214"
 	case download.StatusQueued:
 		return "排队", "117"
 	case download.StatusPaused:

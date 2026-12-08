@@ -5,7 +5,7 @@
 
 ## 依赖
 
-- Go **1.26+**（go.mod 的 go directive 为 1.26.0）
+- Go **1.27+**（go.mod 的 go directive 为 1.27.0）
 - `git`、`make` 可选
 
 ## 克隆与构建
@@ -65,7 +65,7 @@ go build -o goquark ./cmd/goquark
 
 ## Requirements
 
-- Go **1.26+** (the go directive in go.mod is 1.26.0)
+- Go **1.27+** (the go directive in go.mod is 1.27.0)
 - `git`
 
 ## Clone & build

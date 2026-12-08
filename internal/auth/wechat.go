@@ -71,9 +71,6 @@ func Login(cfg *config.Config, m Method, opt Options) (*LoginResult, error) {
 const (
 	wxAppID    = "wxcde89ee65c11b66a"
 	wxClientID = "386" // desktop client (532 is the web page's)
-	// UA of the client's login window.
-	wxUA         = device.SessionUA
-	wxAcceptLang = "zh-CN,zh;q=0.9"
 	// WeChatQRLifetime is how long WeChat keeps a login QR valid; it is the
 	// default wait so the login never gives up on a QR that still works.
 	WeChatQRLifetime = 5 * time.Minute
@@ -133,9 +130,11 @@ func (f *wxFlow) get(ctx context.Context, u, referer, accept string) (*http.Resp
 	if err != nil {
 		return nil, nil, err
 	}
-	req.Header.Set("User-Agent", wxUA)
+	// The login window is the same client, so it shares the session UA.
+	req.Header.Set("User-Agent", device.SessionUA)
 	req.Header.Set("Accept", accept)
-	req.Header.Set("Accept-Language", wxAcceptLang)
+	req.Header.Set("Accept-Encoding", device.AcceptEncoding)
+	req.Header.Set("Accept-Language", device.AcceptLanguage)
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}

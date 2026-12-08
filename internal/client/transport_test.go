@@ -21,7 +21,7 @@ import (
 
 func trustedTransport(t *testing.T, srv *httptest.Server) *browserTransport {
 	t.Helper()
-	tr := NewBrowserTransport(false).(*browserTransport)
+	tr := NewBrowserTransport().(*browserTransport)
 	tr.tlsConfig.RootCAs = x509.NewCertPool()
 	tr.tlsConfig.RootCAs.AddCert(srv.Certificate())
 	tr.proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
@@ -62,12 +62,9 @@ func TestBrowserTransportProtocols(t *testing.T) {
 					t.Fatalf("body=%q err=%v, want %q", body, err, want)
 				}
 			}
-			max := int32(2) // HTTP/1 fallback makes one initial ALPN probe.
-			if h2 {
-				max = 1
-			}
-			if n := connections.Load(); n > max {
-				t.Errorf("opened %d connections, want <= %d (reuse)", n, max)
+			// The connection that learns the protocol is also the one used.
+			if n := connections.Load(); n != 1 {
+				t.Errorf("opened %d connections, want 1 (reuse)", n)
 			}
 		})
 	}
@@ -76,7 +73,7 @@ func TestBrowserTransportProtocols(t *testing.T) {
 func TestBrowserTransportVerifiesCertificate(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("untrusted server reached") }))
 	defer srv.Close()
-	tr := NewBrowserTransport(false).(*browserTransport)
+	tr := NewBrowserTransport().(*browserTransport)
 	defer tr.CloseIdleConnections()
 	hc := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 	if resp, err := hc.Get(srv.URL); err == nil {

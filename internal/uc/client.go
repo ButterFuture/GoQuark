@@ -20,7 +20,9 @@ type Doer interface {
 }
 
 // Client uses the caller's transport and session, without another connection
-// pool or identity store. The raw identifier is held only in clientInfo.
+// pool or identity store: there is no built-in HTTP client, so requests can
+// only leave through the session the caller passes in. The raw identifier is
+// held only in clientInfo.
 type Client struct {
 	http              Doer
 	clientInfo        string
@@ -28,12 +30,11 @@ type Client struct {
 }
 
 func NewClient(httpClient Doer, info string) *Client {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 20 * time.Second}
-	}
 	return &Client{http: httpClient, clientInfo: info,
 		ucURL: "https://access-open.quark.cn/wsg_access", utokenBase: "https://utoken2.uc.cn"}
 }
+
+var errNoSession = errors.New("uc: no session HTTP client")
 
 type StatusError struct{ Status int }
 
@@ -59,6 +60,7 @@ func (c *Client) Call(ctx context.Context, method string, data Params) (map[stri
 	if method == "" || c.clientInfo == "" {
 		return nil, errors.New("uc: method and client_info are required")
 	}
+
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	id, err := uuid.NewRandom()
@@ -186,6 +188,9 @@ func (c *Client) postUtoken(ctx context.Context, path string, data Params) (map[
 }
 
 func (c *Client) send(req *http.Request) ([]byte, error) {
+	if c.http == nil {
+		return nil, errNoSession
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		// net/http's URL error contains signed query parameters. Keep the cause

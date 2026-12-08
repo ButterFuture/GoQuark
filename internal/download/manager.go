@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/ButterFuture/GoQuark/internal/client"
@@ -27,7 +26,6 @@ const (
 	StatusFinalizing Status = "finalizing" // bytes complete; flushing/closing file
 	StatusPausing    Status = "pausing"    // pause requested; waiting for workers (non-blocking UI)
 	StatusPaused     Status = "paused"
-	StatusRetrying   Status = "retrying" // transient failure; waiting out the backoff before another attempt
 	StatusDone       Status = "done"
 	StatusError      Status = "error"
 	StatusCancel     Status = "cancelled"
@@ -54,6 +52,11 @@ type Task struct {
 	// AutoPausedByQuit: set when pause is caused by app quit (not manual pause).
 	// Only these tasks prompt "恢复下载" on next startup.
 	AutoPausedByQuit bool `json:"auto_paused_by_quit,omitempty"`
+	// Note says where the automatic retry stands ("第 2/3 次重试：…") and
+	// RetryAt when the next attempt is due; both are empty otherwise and
+	// neither is written to the history.
+	Note    string    `json:"note,omitempty"`
+	RetryAt time.Time `json:"retry_at,omitzero"`
 
 	doneAt  atomic.Int64
 	cancel  context.CancelFunc
@@ -76,9 +79,14 @@ type Snapshot struct {
 	StartedAt time.Time     `json:"started_at,omitempty"`
 	EndedAt   time.Time     `json:"ended_at,omitempty"`
 	Percent   float64       `json:"percent"`
-	Elapsed   time.Duration `json:"elapsed"`             // time spent downloading so far
-	ETA       time.Duration `json:"eta,omitempty"`       // estimated remaining (0 if unknown)
-	HasETA    bool          `json:"has_eta"`             // true when ETA is meaningful
+	Elapsed   time.Duration `json:"elapsed"`       // time spent downloading so far
+	ETA       time.Duration `json:"eta,omitempty"` // estimated remaining (0 if unknown)
+	HasETA    bool          `json:"has_eta"`       // true when ETA is meaningful
+	// Note is set while a failed task is being retried by itself: which
+	// retry it is and, while it waits, why the last attempt failed.
+	Note string `json:"note,omitempty"`
+	// RetryAt is when the next automatic attempt is due; zero if none is.
+	RetryAt time.Time `json:"retry_at,omitzero"`
 }
 
 // PersistTask is disk form for download history (active + completed).
@@ -113,55 +121,6 @@ const (
 	maxLiveCap     = 10
 )
 
-// Auto-retry tuning for failed downloads (see run): a transient failure gets
-// up to maxAutoRetries further attempts, waiting retryBackoffSteps[n-1]
-// before attempt n. Variables so tests can shrink the timings.
-var (
-	maxAutoRetries    = 3
-	retryBackoffSteps = []time.Duration{5 * time.Second, 15 * time.Second, 45 * time.Second}
-)
-
-// retryBackoff returns the wait before auto-retry n (1-based).
-func retryBackoff(n int) time.Duration {
-	if n < 1 {
-		return 0
-	}
-	if n > len(retryBackoffSteps) {
-		n = len(retryBackoffSteps)
-	}
-	return retryBackoffSteps[n-1]
-}
-
-// retryableErr classifies a download failure for the auto-retry loop. Auth
-// problems, vanished files and disk trouble need the user and are permanent;
-// network hiccups, rate limits and server errors are worth another attempt.
-func retryableErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if client.IsAuthError(err) {
-		return false
-	}
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		switch errno {
-		case syscall.ENOSPC, syscall.EROFS, syscall.EACCES, syscall.EISDIR, syscall.ENOENT:
-			return false
-		}
-		return true // ECONNRESET, ETIMEDOUT, EPIPE … transient
-	}
-	s := strings.ToLower(err.Error())
-	for _, permanent := range []string{
-		"no space left", "permission denied", "read-only file system",
-		"status 404", "not found", "no such file",
-	} {
-		if strings.Contains(s, permanent) {
-			return false
-		}
-	}
-	return true
-}
-
 // Manager tracks concurrent downloads for TUI + CLI.
 type Manager struct {
 	mu        sync.RWMutex
@@ -173,12 +132,16 @@ type Manager struct {
 	loaded    bool
 	// live hands out the file slots; a task parks on it until one is free.
 	live *slots
+	// retries is how many times a failed task is tried again by itself.
+	retries int
 	// saves counts the state writes still in flight. They run off the caller's
 	// goroutine, so without it nothing can tell when the state file has
 	// stopped changing.
 	saves sync.WaitGroup
 	// optional: re-resolve URL from fid on resume
 	ResolveURL func(fid string) (url string, total int64, err error)
+	// optional: one line per link refresh and per stalled request
+	Logf func(format string, args ...any)
 	// OnReloadSession, if set, rebinds the client from the saved login.
 	OnReloadSession func()
 
@@ -210,7 +173,7 @@ func NewManager(c *client.Client, destDir string) *Manager {
 	if destDir == "" {
 		destDir = "downloads"
 	}
-	m := &Manager{client: c, destDir: destDir, live: newSlots(defaultMaxLive)}
+	m := &Manager{client: c, destDir: destDir, live: newSlots(defaultMaxLive), retries: defaultAutoRetries}
 	m.statePath = defaultStatePath()
 	return m
 }
@@ -414,31 +377,152 @@ func (m *Manager) run(cl *client.Client, t *Task, resume bool) {
 	t.cancel = cancel
 	m.mu.Unlock()
 
-	// Park until one of the file slots frees up. m.mu must be released first:
-	// waiting with it held would freeze every other task, and the TUI with
-	// them, for as long as the queue is busy.
-	if !m.live.acquire(ctx) {
-		return
-	}
-	defer m.live.release()
+	onProgress := m.progressFunc(t)
+	// retried counts the automatic retries already made. Every pass of the
+	// loop is one attempt; between two of them the task waits as queued and
+	// holds no file slot, so a failing file never blocks the ones behind it.
+	for retried := 0; ; retried++ {
+		// Park until one of the file slots frees up. m.mu must be released
+		// first: waiting with it held would freeze every other task, and the
+		// TUI with them, for as long as the queue is busy.
+		if !m.live.acquire(ctx) {
+			return
+		}
 
-	m.mu.Lock()
-	// Sitting in the queue is where a pause or a cancel is most likely to land,
-	// so the status has to be read again now that the slot is ours.
-	if ctx.Err() != nil || t.Status != StatusQueued {
+		m.mu.Lock()
+		// Sitting in the queue is where a pause or a cancel is most likely to
+		// land, so the status has to be read again now that the slot is ours.
+		if ctx.Err() != nil || t.Status != StatusQueued {
+			m.mu.Unlock()
+			m.live.release()
+			return
+		}
+		t.Status = StatusRunning
+		// first start, resume or retry: mark segment start for elapsed accumulation
+		t.StartedAt = time.Now()
+		t.Error = ""
+		t.RetryAt = time.Time{}
+		budget := m.retries
+		if retried > 0 {
+			t.Note = retryLabel(retried, max(budget, retried))
+		}
 		m.mu.Unlock()
-		return
+
+		// A retry always takes a fresh link and continues from the part map.
+		err := m.attempt(ctx, cl, t, resume || retried > 0, retried == 0, onProgress)
+		m.live.release()
+
+		// accumulate this attempt's active time before the status is settled
+		m.mu.Lock()
+		if !t.StartedAt.IsZero() {
+			t.ActiveElapsed += time.Since(t.StartedAt)
+			t.StartedAt = time.Time{} // close segment so snap() won't double-count
+		}
+		m.mu.Unlock()
+
+		if err == nil {
+			m.finish(t, StatusDone, nil)
+			return
+		}
+		if errors.Is(err, errStopped) {
+			// paused or cancelled while resolving; leave the status alone
+			return
+		}
+		if ctx.Err() != nil {
+			// paused/cancelled — keep partial progress; NEVER disk-I/O under lock
+			// (save would block List() and freeze the TUI).
+			m.mu.Lock()
+			t.EndedAt = time.Now()
+			t.Done = t.doneAt.Load()
+			t.Speed = 0
+			t.clearRetry()
+			// pauseMany sets Pausing first; settle to Paused here
+			if t.Status == StatusPausing || t.Status == StatusPaused {
+				t.Status = StatusPaused
+			} else if t.Status != StatusPaused {
+				t.Status = StatusCancel
+				t.Error = "cancelled"
+			}
+			m.mu.Unlock()
+			// async persist so UI keeps spinning
+			m.saves.Add(1)
+			go func() {
+				defer m.saves.Done()
+				m.saveAsync()
+			}()
+			return
+		}
+		// shorten huge URL noise in UI: keep first line / host error only
+		short := shortErr(err)
+		if classify(err) == errPermanent || retried >= budget {
+			if retried > 0 {
+				short = fmt.Errorf("已自动重试 %d 次: %w", retried, short)
+			}
+			m.finish(t, StatusError, short)
+			return
+		}
+
+		wait := retryWait(retried + 1)
+		m.mu.Lock()
+		// A pause or a cancel may have landed since the attempt returned;
+		// its status stands and whoever set it settles the task.
+		if t.Status != StatusRunning && t.Status != StatusFinalizing {
+			m.mu.Unlock()
+			return
+		}
+		t.Status = StatusQueued
+		t.Speed = 0
+		t.RetryAt = time.Now().Add(wait)
+		t.Note = retryLabel(retried+1, budget) + "：" + clip(short.Error(), 60)
+		logf := m.Logf
+		m.mu.Unlock()
+		if logf != nil {
+			logf("download: %s failed (%v); retry %d/%d in %s", t.Name, short, retried+1, budget, wait)
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			// Paused, cancelled or removed while waiting, exactly like a
+			// task still in the queue: the status is not ours to touch.
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
-	t.Status = StatusRunning
-	// first start or resume: mark segment start for elapsed accumulation
-	t.StartedAt = time.Now()
-	t.Error = ""
+}
+
+// progressFunc is the OnProgress callback of every fetch of t.
+func (m *Manager) progressFunc(t *Task) func(done, total int64, speed float64) {
+	return func(done, total int64, speed float64) {
+		t.doneAt.Store(done)
+		m.mu.Lock()
+		t.Done = done
+		t.Total = total
+		t.Speed = speed
+		// When bytes hit 100% but File() has not returned, we are flushing/closing.
+		// Surface that so TUI can show spinner instead of stuck "下载中 100%".
+		if t.Status == StatusRunning && total > 0 && done >= total {
+			t.Status = StatusFinalizing
+			t.Speed = 0
+		}
+		m.mu.Unlock()
+	}
+}
+
+// attempt is one try at the file: resolve the link, fetch, and on the first
+// try only, fetch once more on a fresh link if that failed (common for small
+// files). It returns errStopped when a pause or a cancel ended it before the
+// fetch began.
+func (m *Manager) attempt(ctx context.Context, cl *client.Client, t *Task, resume, first bool, onProgress func(done, total int64, speed float64)) error {
+	m.mu.RLock()
 	urlStr := t.URL
 	fid := t.FID
 	dest := t.Dest
 	resolve := m.ResolveURL
 	fetch := m.fetch
-	m.mu.Unlock()
+	logf := m.Logf
+	m.mu.RUnlock()
 	if fetch == nil {
 		fetch = File
 	}
@@ -457,175 +541,59 @@ func (m *Manager) run(cl *client.Client, t *Task, resume bool) {
 		}
 	}
 	if ctx.Err() != nil {
-		// paused or cancelled while resolving; leave the status alone
-		return
+		return errStopped
 	}
 	if urlStr == "" {
-		if resolveErr != nil {
-			m.finish(t, StatusError, resolveErr)
-			return
+		switch {
+		case resolveErr != nil:
+			return resolveErr
+		case fid == "" || resolve == nil:
+			return errNoLink
 		}
-		m.finish(t, StatusError, fmt.Errorf("empty download url"))
-		return
+		return errors.New("empty download url")
 	}
 
-	// try download; on failure refresh CDN URL once and retry (common for small files)
-	err := fetch(ctx, cl, urlStr, dest, Options{
-		Resume: resume,
-		OnProgress: func(done, total int64, speed float64) {
-			t.doneAt.Store(done)
-			m.mu.Lock()
-			t.Done = done
-			t.Total = total
-			t.Speed = speed
-			// When bytes hit 100% but File() has not returned, we are flushing/closing.
-			// Surface that so TUI can show spinner instead of stuck "下载中 100%".
-			if t.Status == StatusRunning && total > 0 && done >= total {
-				t.Status = StatusFinalizing
-				t.Speed = 0
+	// relink lets the running download replace its own link: before the link
+	// expires, when the CDN refuses it, when the transfer stalls. ResolveURL
+	// takes no context, so the wait for it is what ends on pause or cancel.
+	var relink func(context.Context) (string, error)
+	if fid != "" && resolve != nil {
+		relink = func(ctx context.Context) (string, error) {
+			type result struct {
+				url string
+				err error
 			}
-			m.mu.Unlock()
-		},
-	})
-	if err != nil && ctx.Err() == nil && retryableErr(err) && fid != "" && resolve != nil {
+			ch := make(chan result, 1)
+			go func() {
+				u, _, err := resolve(fid)
+				ch <- result{u, err}
+			}()
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case r := <-ch:
+				if r.err == nil && r.url != "" {
+					m.mu.Lock()
+					t.URL = r.url
+					m.mu.Unlock()
+				}
+				return r.url, r.err
+			}
+		}
+	}
+
+	opt := Options{Resume: resume, Resolve: relink, Logf: logf, OnProgress: onProgress}
+	err := fetch(ctx, cl, urlStr, dest, opt)
+	if err != nil && first && ctx.Err() == nil && fid != "" && resolve != nil {
 		if u, _, rerr := resolve(fid); rerr == nil && u != "" && u != urlStr {
-			urlStr = u
 			m.mu.Lock()
 			t.URL = u
 			m.mu.Unlock()
-			err = fetch(ctx, cl, urlStr, dest, Options{
-				Resume: true,
-				OnProgress: func(done, total int64, speed float64) {
-					t.doneAt.Store(done)
-					m.mu.Lock()
-					t.Done = done
-					t.Total = total
-					t.Speed = speed
-					if t.Status == StatusRunning && total > 0 && done >= total {
-						t.Status = StatusFinalizing
-						t.Speed = 0
-					}
-					m.mu.Unlock()
-				},
-			})
+			opt.Resume = true
+			err = fetch(ctx, cl, u, dest, opt)
 		}
 	}
-
-	// Auto-retry transient failures with backoff. A download can die on a
-	// network blip, a rate limit or a server hiccup; instead of leaving the
-	// task in the error list for a manual retry, give it a few more attempts
-	// on a freshly resolved link. Permanent errors (auth, file gone, disk
-	// full) and user pauses/cancels fail as before. The task shows as
-	// "retrying" while it waits; every attempt resumes from the part map, so
-	// no bytes are lost between tries.
-	autoRetries := 0
-	for err != nil && ctx.Err() == nil && autoRetries < maxAutoRetries && retryableErr(err) {
-		wait := retryBackoff(autoRetries + 1)
-		m.mu.Lock()
-		if ctx.Err() != nil {
-			// A pause/cancel raced into this iteration (it may have landed
-			// between the loop-condition check and here): do not overwrite
-			// the status — pauseMany and the handlers below own it.
-			m.mu.Unlock()
-			break
-		}
-		autoRetries++
-		t.Status = StatusRetrying
-		t.Speed = 0
-		t.Error = fmt.Sprintf("下载失败，自动重试 %d/%d，%s 后继续", autoRetries, maxAutoRetries, wait)
-		m.mu.Unlock()
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
-		}
-		if ctx.Err() != nil {
-			// Paused or cancelled while waiting: leave the status to the
-			// handlers below (pauseMany already marked it Pausing).
-			break
-		}
-		// Fresh link for every retry: the old one may be what failed.
-		if fid != "" && resolve != nil {
-			if u, _, rerr := resolve(fid); rerr == nil && u != "" {
-				urlStr = u
-				m.mu.Lock()
-				t.URL = u
-				m.mu.Unlock()
-			}
-		}
-		m.mu.Lock()
-		if ctx.Err() != nil {
-			// Same race as above, after the resolve round-trip.
-			m.mu.Unlock()
-			break
-		}
-		t.Status = StatusRunning
-		t.Error = ""
-		m.mu.Unlock()
-		err = fetch(ctx, cl, urlStr, dest, Options{
-			Resume: true,
-			OnProgress: func(done, total int64, speed float64) {
-				t.doneAt.Store(done)
-				m.mu.Lock()
-				t.Done = done
-				t.Total = total
-				t.Speed = speed
-				if t.Status == StatusRunning && total > 0 && done >= total {
-					t.Status = StatusFinalizing
-					t.Speed = 0
-				}
-				m.mu.Unlock()
-			},
-		})
-	}
-	if err != nil && autoRetries > 0 && ctx.Err() == nil {
-		// Surface that the task already tried on its own, so the error is
-		// not mistaken for a first-attempt failure needing manual action.
-		err = fmt.Errorf("自动重试 %d 次后仍失败: %w", autoRetries, err)
-	}
-
-	// accumulate this run's active time before status finalization
-	m.mu.Lock()
-	if !t.StartedAt.IsZero() {
-		t.ActiveElapsed += time.Since(t.StartedAt)
-		t.StartedAt = time.Time{} // close segment so snap() won't double-count
-	}
-	m.mu.Unlock()
-
-	if err != nil {
-		if ctx.Err() != nil {
-			// paused/cancelled — keep partial progress; NEVER disk-I/O under lock
-			// (save would block List() and freeze the TUI).
-			m.mu.Lock()
-			t.EndedAt = time.Now()
-			t.Done = t.doneAt.Load()
-			t.Speed = 0
-			// pauseMany sets Pausing first; settle to Paused here
-			if t.Status == StatusPausing || t.Status == StatusPaused {
-				t.Status = StatusPaused
-			} else if t.Status != StatusPaused {
-				t.Status = StatusCancel
-				// keep a more informative message (e.g. cancelMany's
-				// "cancelled by user") if one was already set
-				if t.Error == "" {
-					t.Error = "cancelled"
-				}
-			}
-			m.mu.Unlock()
-			// async persist so UI keeps spinning
-			m.saves.Add(1)
-			go func() {
-				defer m.saves.Done()
-				m.saveAsync()
-			}()
-			return
-		}
-		// shorten huge URL noise in UI: keep first line / host error only
-		m.finish(t, StatusError, shortErr(err))
-		return
-	}
-	m.finish(t, StatusDone, nil)
+	return err
 }
 
 func shortErr(err error) error {
@@ -665,6 +633,7 @@ func (m *Manager) finish(t *Task, st Status, err error) {
 	t.Done = t.doneAt.Load()
 	t.Speed = 0
 	t.Status = st
+	t.clearRetry()
 	if err != nil {
 		t.Error = err.Error()
 	}
@@ -729,7 +698,7 @@ func (m *Manager) pauseMany(ids map[string]bool, wait bool) int {
 	var active []*Task
 	for _, t := range m.tasks {
 		switch t.Status {
-		case StatusRunning, StatusQueued, StatusFinalizing, StatusRetrying:
+		case StatusRunning, StatusQueued, StatusFinalizing:
 			// ok to pause
 		default:
 			continue
@@ -740,6 +709,7 @@ func (m *Manager) pauseMany(ids map[string]bool, wait bool) int {
 		// Intermediate state: UI shows "暂停中" + spinner; TUI never waits.
 		t.Status = StatusPausing
 		t.Speed = 0
+		t.clearRetry()
 		// wait=true is only used by quit → these should auto-resume next launch
 		if wait {
 			t.AutoPausedByQuit = true
@@ -811,11 +781,11 @@ func (m *Manager) cancelMany(ids map[string]bool, wait bool) int {
 	n := 0
 	for _, t := range m.tasks {
 		switch t.Status {
-		case StatusRunning, StatusQueued, StatusFinalizing, StatusRetrying, StatusPaused, StatusError:
+		case StatusRunning, StatusQueued, StatusFinalizing, StatusPaused, StatusError:
 			if ids != nil && !ids[t.ID] {
 				continue
 			}
-			if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusRetrying || t.Status == StatusPausing {
+			if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing {
 				if t.cancel != nil {
 					t.cancel()
 				}
@@ -824,6 +794,7 @@ func (m *Manager) cancelMany(ids map[string]bool, wait bool) int {
 			t.Status = StatusCancel
 			t.Error = "cancelled by user"
 			t.Speed = 0
+			t.clearRetry()
 			t.EndedAt = time.Now()
 			n++
 		}
@@ -887,13 +858,13 @@ func (m *Manager) ResumeIDs(ids []string) int {
 		t.Status = StatusQueued
 		t.Error = ""
 		t.Speed = 0
+		t.clearRetry()
 		t.AutoPausedByQuit = false
 		m.launchLocked(cl, t, true)
 		n++
 	}
 	return n
 }
-
 
 // AtDisplay returns snapshot for display index (active first, then finished), or nil.
 func (m *Manager) AtDisplay(i int) *Snapshot {
@@ -911,7 +882,7 @@ func (m *Manager) LiveCount() (live, queued, limit int) {
 	m.mu.RLock()
 	for _, t := range m.tasks {
 		switch t.Status {
-		case StatusRunning, StatusFinalizing, StatusRetrying:
+		case StatusRunning, StatusFinalizing:
 			live++
 		case StatusQueued:
 			queued++
@@ -930,7 +901,7 @@ func (m *Manager) ActiveCount() int {
 	defer m.mu.RUnlock()
 	n := 0
 	for _, t := range m.tasks {
-		if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing || t.Status == StatusRetrying {
+		if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing {
 			n++
 		}
 	}
@@ -1010,7 +981,7 @@ func (m *Manager) ClearQuitResumeFlags() {
 // isActiveGroup: still "in progress" section (top of download center).
 func isActiveGroup(s Status) bool {
 	switch s {
-	case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing, StatusRetrying, StatusPaused, StatusError:
+	case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing, StatusPaused, StatusError:
 		return true
 	default:
 		return false
@@ -1020,6 +991,7 @@ func isActiveGroup(s Status) bool {
 // List returns snapshots in display order:
 //  1. active group (running/queued/paused/error) — newest first
 //  2. finished group (done/cancelled) — newest first
+//
 // Completed tasks are kept (not auto-removed).
 // Within each group: later downloads on top, earlier ones below.
 func (m *Manager) List() []Snapshot {
@@ -1031,7 +1003,7 @@ func (m *Manager) List() []Snapshot {
 	for _, t := range m.tasks {
 		s := snap(t)
 		// live progress for running tasks
-		if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing || t.Status == StatusRetrying {
+		if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusFinalizing || t.Status == StatusPausing {
 			s.Done = t.doneAt.Load()
 			if s.Total > 0 {
 				s.Percent = float64(s.Done) * 100 / float64(s.Total)
@@ -1114,7 +1086,7 @@ func (m *Manager) LoadPersisted() ([]PersistTask, error) {
 		// incomplete that was running at crash → treat as quit-pause (offer resume)
 		autoQuit := it.AutoPausedByQuit
 		switch st {
-		case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing, StatusRetrying:
+		case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing:
 			st = StatusPaused
 			autoQuit = true // abrupt exit / old build without flag
 		case StatusDone, StatusCancel, StatusPaused, StatusError:
@@ -1214,11 +1186,10 @@ func (m *Manager) busyAtLocked(dest string) *Task {
 
 // holdsDest is true while a task is still writing its file or is about to.
 // StatusPaused is deliberately absent: a paused task keeps its part file so it
-// can resume, but the user is allowed to replace it. StatusRetrying counts:
-// the task holds a live slot and its next attempt writes the same file.
+// can resume, but the user is allowed to replace it.
 func holdsDest(s Status) bool {
 	switch s {
-	case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing, StatusRetrying:
+	case StatusRunning, StatusQueued, StatusFinalizing, StatusPausing:
 		return true
 	default:
 		return false
@@ -1235,7 +1206,7 @@ func snapOf(t *Task) *Snapshot {
 
 func rankStatus(s Status) int {
 	switch s {
-	case StatusRunning, StatusRetrying:
+	case StatusRunning:
 		return 5
 	case StatusFinalizing:
 		return 5
@@ -1264,7 +1235,6 @@ func (m *Manager) DisplayIndex(id string) int {
 	}
 	return -1
 }
-
 
 // ResumePaused starts all paused tasks that were auto-paused by quit.
 // Manual pauses stay paused unless the user resumes them individually / with r after selecting.
@@ -1307,6 +1277,7 @@ func (m *Manager) resumePaused(all bool) int {
 		t.Status = StatusQueued
 		t.Error = ""
 		t.Speed = 0
+		t.clearRetry()
 		t.AutoPausedByQuit = false // clear once we resume
 		// Same slot limit applies, so a bulk resume queues rather than
 		// starting everything at once.
@@ -1329,9 +1300,8 @@ func (m *Manager) RemoveID(id string) bool {
 	for _, t := range m.tasks {
 		if t.ID == id {
 			found = true
-			// stop if still running or waiting out a retry backoff —
-			// otherwise the orphan keeps writing the file invisibly
-			if t.cancel != nil && (t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusRetrying) {
+			// stop if still running
+			if t.cancel != nil && (t.Status == StatusRunning || t.Status == StatusQueued) {
 				t.cancel()
 			}
 			continue
@@ -1474,17 +1444,17 @@ func (m *Manager) snapshotLocked() []PersistTask {
 			continue
 		}
 		item := PersistTask{
-			ID:            t.ID,
-			Name:          t.Name,
-			Dest:          t.Dest,
-			FID:           t.FID,
-			Total:         t.Total,
-			Done:          t.doneAt.Load(),
-			PartSize:      t.PartSize,
-			Status:        t.Status,
-			Error:         t.Error,
-			CreatedAt:     t.CreatedAt,
-			EndedAt:       t.EndedAt,
+			ID:               t.ID,
+			Name:             t.Name,
+			Dest:             t.Dest,
+			FID:              t.FID,
+			Total:            t.Total,
+			Done:             t.doneAt.Load(),
+			PartSize:         t.PartSize,
+			Status:           t.Status,
+			Error:            t.Error,
+			CreatedAt:        t.CreatedAt,
+			EndedAt:          t.EndedAt,
 			ActiveElapsed:    t.ActiveElapsed.Nanoseconds(),
 			AutoPausedByQuit: t.AutoPausedByQuit,
 		}
@@ -1583,6 +1553,8 @@ func snap(t *Task) Snapshot {
 		CreatedAt: t.CreatedAt,
 		StartedAt: t.StartedAt,
 		EndedAt:   t.EndedAt,
+		Note:      t.Note,
+		RetryAt:   t.RetryAt,
 	}
 	if t.Total > 0 {
 		s.Percent = float64(t.Done) * 100 / float64(t.Total)
@@ -1610,7 +1582,7 @@ func snap(t *Task) Snapshot {
 
 	// ETA from current speed (preferred) or average speed from elapsed
 	// Finalizing = bytes done; no remaining ETA.
-	if t.Status == StatusRunning || t.Status == StatusQueued || t.Status == StatusRetrying {
+	if t.Status == StatusRunning || t.Status == StatusQueued {
 		remain := t.Total - t.Done
 		if remain < 0 {
 			remain = 0

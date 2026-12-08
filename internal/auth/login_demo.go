@@ -82,10 +82,10 @@ func loginQRDemo(cfg *config.Config, opt Options) (*LoginResult, error) {
 	cookies := map[string]string{
 		"__pus":  "demo_pus_" + demobuild.FakeMachineID(seed)[:16],
 		"__uid":  uid,
-		"__kps":  "demo_kps_" + demobuild.FakeMachineID(seed^1)[:16],
+		"__kps":  "demo_kps_" + demobuild.FakeMachineID(seed ^ 1)[:16],
 		"__puus": "demo_puus",
 	}
-	st := "demo_service_ticket_" + demobuild.FakeMachineID(seed^2)[:12]
+	st := "demo_service_ticket_" + demobuild.FakeMachineID(seed ^ 2)[:12]
 	cfg.SetSession(cookies, st, user, "scan")
 	if err := cfg.Save(); err != nil {
 		return nil, err

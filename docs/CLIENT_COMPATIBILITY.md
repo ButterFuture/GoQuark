@@ -12,9 +12,9 @@ Status against the 2026-10-28 difference report:
 | D2 | Version parameter and persistent local GUID; an official WSGUID can be supplied, but generation remains unavailable |
 | D3 | Encrypted login id if supplied, stable GUID fallback otherwise |
 | D4 | Forward encrypted id and `uc_param_str` when supplied; encrypted-id generation remains unavailable |
-| D5 | Chrome 112 TLS preset and working HTTP/2 negotiation; HTTP/2 fingerprint still differs |
+| D5 | The client's TLS ClientHello, HTTP/2 connection preface and header order |
 | D7, D8 | Membership tiers, shared twelve-request cap and 8 MiB partition threshold |
-| D10 | Pending real-client capture; Referer/Origin unchanged |
+| D10 | Origin and Referer are the pan site on every host, the only Origin `drive-pc` accepts |
 
 ## Device identity and login
 
@@ -72,23 +72,38 @@ component.
 
 ## Transport and headers
 
-API, login and CDN requests share the PC session User-Agent, including the
-channel suffix. JSON API requests also carry the macOS client hints,
-Accept-Language and fetch metadata. The Referer and Origin remain the pan
-home page: a real client request capture is needed before changing that
-assumption, including for `drive-pc` requests.
+Every request to Quark leaves through one session transport, which sets the
+PC session User-Agent itself: API, login, CDN and any later channel (uploads,
+reports) share it, including the `quark-cloud-drive/3.24.0` product token and
+the channel suffix. JSON API and login requests also carry the macOS client
+hints, `Accept-Language: zh-CN,zh;q=0.9`, `Accept-Encoding: gzip, deflate, br`
+and fetch metadata with `Sec-Fetch-Site: cross-site` on every host. Origin
+and Referer are `https://pan.quark.cn` on every host, without a trailing
+slash: `drive-pc.quark.cn` answers any other Origin with 403 "Invalid CORS
+request". WeChat's own
+pages keep the Referer chain of the login window.
 
-HTTPS uses uTLS 1.8.2's `HelloChrome_112_PSK_Shuf`, with an empty PSK omitted.
-ALPN routes an h2 connection to `golang.org/x/net/http2`; HTTP/1.1-only
-servers use a separate transport with the actual ALPN extension restricted
-to HTTP/1.1. Connections are pooled. HTTP(S) CONNECT and SOCKS proxies from
-the usual proxy environment variables still apply, including `NO_PROXY`.
-Certificate verification remains enabled.
+HTTPS uses uTLS 1.8.2 with Chrome 112's ClientHello adjusted to the client's:
+TLS 1.3 down to 1.0 offered (1.2 is the lowest accepted), no certificate
+compression, padding to 512 bytes, ALPN `http/1.1, h2`, and no pre-shared key
+on a first connection. The server chooses the protocol; the Quark API, login
+and CDN hosts choose HTTP/2. An HTTP/2 connection opens with SETTINGS
+`1=65536, 2=0, 3=1000, 4=6291456, 6=262144` and a connection WINDOW_UPDATE of
+15663105, and sends pseudo-headers as `:method, :authority, :scheme, :path`.
+Request headers follow Chrome 112's fetch order on both protocols; that order
+is Chrome's, not taken from a capture of the client. A server that selects
+HTTP/1.1 is served on the same connection that learned it. Connections are
+pooled. HTTP(S) CONNECT and SOCKS proxies from the usual proxy environment
+variables still apply, including `NO_PROXY`. Certificate verification
+remains enabled.
 
-The HTTP/2 SETTINGS sequence, flow control, priorities and header encoding
-are still Go's. Reproducing Chromium's HTTP/2 fingerprint needs a separate
-implementation and comparison against an actual client capture. A Chrome
-ClientHello alone does not establish that these layers match.
+Compression is not negotiated by the transport. A request that names
+encodings gets its gzip, deflate or brotli response decoded; CDN requests ask
+for `identity` and are passed through as sent.
+
+HPACK encoding choices and flow-control timing are the HTTP/2 library's. The
+update check talks to the release host, not to Quark, and keeps its own
+User-Agent and a plain client.
 
 ## Downloads
 
@@ -111,7 +126,8 @@ before the existing file is changed.
 Local regression tests cover identity migration, system-name fallbacks,
 UUID v4 generation, private identity redaction, concurrent cookie rotation,
 public query parameters,
-encrypted-id forwarding, HTTP/2 and HTTP/1.1 with connection reuse, proxy
+encrypted-id forwarding, the ClientHello, the HTTP/2 preface, header order
+on both protocols, response decoding, HTTP/2 and HTTP/1.1 with connection reuse, proxy
 tunnelling, certificate rejection, membership limits, the total request
 cap, the 8 MiB boundary and resume compatibility. They do not establish that
 Quark accepts a login, that the local GUID equals an official WSGUID, or

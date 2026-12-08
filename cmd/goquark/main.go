@@ -459,7 +459,7 @@ func cmdLS(args []string) {
 		fmt.Printf("%s  fid=%s  (file)\n", path, fid)
 		return
 	}
-	entries, err := api.ListDir(c, fid, 1, 100)
+	entries, err := api.ListAll(c, fid)
 	done()
 	if err != nil {
 		fatal(err)
@@ -637,6 +637,13 @@ func cmdDownloads(args []string) {
 				s.ID, st, pct, spd, el, eta, s.Name, s.Dest)
 			if s.Error != "" && s.Status != download.StatusDone {
 				fmt.Printf("  error: %s\n", s.Error)
+			}
+			if s.Note != "" {
+				note := s.Note
+				if wait := time.Until(s.RetryAt); wait > 0 {
+					note += " · " + download.FormatDuration(wait+time.Second/2) + " 后"
+				}
+				fmt.Printf("  note: %s\n", note)
 			}
 		}
 		active, done := 0, 0

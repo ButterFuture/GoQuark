@@ -15,8 +15,8 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.3.0-blue">
-  <img alt="go" src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go">
+  <img alt="version" src="https://img.shields.io/badge/version-1.4.0-blue">
+  <img alt="go" src="https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go">
   <img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey">
 </p>
@@ -97,7 +97,7 @@ curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/i
 
 ```bash
 # 指定版本 / 目录
-curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.3.0
+curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.4.0
 curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --dir ~/.local/bin
 ```
 
@@ -121,8 +121,8 @@ brew install ButterFuture/tap/goquark
 4. `chmod +x goquark_*` 后移到 `PATH` 中，并重命名为 `goquark`
 
 ```bash
-chmod +x goquark_1.3.0_linux_amd64
-sudo mv goquark_1.3.0_linux_amd64 /usr/local/bin/goquark
+chmod +x goquark_1.4.0_linux_amd64
+sudo mv goquark_1.4.0_linux_amd64 /usr/local/bin/goquark
 ```
 
 安装完成后，**推荐直接启动 TUI**：
@@ -186,6 +186,7 @@ goquark version
 | 默认下载目录 | `~/Downloads/GoQuark`（可用 `download_dir` / `GOQUARK_DOWNLOAD_DIR`） |
 | 同时下载文件数 | 默认 3，其余排队；配置文件里的 `max_downloads` 可改为 1–10，MCP 也可修改 |
 | 单文件分片并发 | 配置文件里的 `concurrency` 可设 1–12，任何账号都按设定值；不设则普通账号 4、会员 12。所有下载合计最多 12 个 CDN 请求，MCP 也可修改 |
+| 失败自动重试 | 下载失败的任务自动重试 3 次，间隔 10 秒、30 秒、90 秒，等待期间回到排队、不占下载名额；配置文件里的 `download_retries` 可设 1–10，负数为关闭，MCP 也可修改。登录失效、网盘拒绝下载、本地磁盘错误不重试 |
 
 新下载的文件达到 8 MiB 才分片，以下使用单流并支持续传；旧版已分片的任务继续按原分片恢复。设备标识与客户端兼容性的边界见 [兼容性说明](docs/CLIENT_COMPATIBILITY.md)。
 
@@ -271,7 +272,7 @@ goquark version
 | `goquark_download` | 下载 |
 | `goquark_downloads` | 下载任务列表 |
 | `goquark_download_control` | 暂停 / 恢复 / 取消 |
-| `goquark_download_settings` | 查看 / 修改同时下载文件数（`max_downloads`），默认写入配置 |
+| `goquark_download_settings` | 查看 / 修改同时下载文件数（`max_downloads`）、失败自动重试次数（`retries`），默认写入配置 |
 | `goquark_check_update` | 检查更新 |
 | `goquark_update` | 应用更新（`apply=true`） |
 
@@ -283,7 +284,7 @@ goquark version
 
 | 项目 | 说明 |
 |------|------|
-| 唯一来源 | 仓库根目录 [`VERSION`](VERSION)（当前 **1.3.0**） |
+| 唯一来源 | 仓库根目录 [`VERSION`](VERSION)（当前 **1.4.0**） |
 | 构建注入 | `scripts/build.sh` / CI 通过 `-ldflags` 写入二进制 |
 | 本地 `go run` | 未注入时显示 `dev` |
 
@@ -295,7 +296,7 @@ goquark version        # 查看已注入版本
 
 版本号遵循语义化版本：只含修复的发布加最后一位（1.1.0 → 1.1.1），加了或改了功能的发布加中间一位（1.1.x → 1.2.0），第一位留给不兼容的改动。1.0.6 之前每次发布都只加最后一位，从 1.1.0 起按这个规则走。
 
-发版建议：改功能 → 确认 → 更新 `VERSION` → 打 tag `v1.3.0` → CI / Release。
+发版建议：改功能 → 确认 → 更新 `VERSION` → 打 tag `v1.4.0` → CI / Release。
 
 ---
 

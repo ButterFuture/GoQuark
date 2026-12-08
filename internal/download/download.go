@@ -24,6 +24,13 @@ type Options struct {
 	Limit       int64 // 0 = full file
 	Resume      bool  // keep existing file + skip completed parts
 	OnProgress  func(done, total int64, speed float64)
+	// Resolve returns a new link to the same file. With it a download
+	// replaces its link before the link expires, when the CDN refuses it and
+	// when the transfer stalls, and gives up on a request that stops
+	// delivering. nil leaves the download on the link it was given.
+	Resolve func(ctx context.Context) (string, error)
+	// Logf, if set, receives one line per link refresh and per stall.
+	Logf func(format string, args ...any)
 }
 
 // Small-file threshold: below this, use single GET (no Range multipart).
@@ -43,13 +50,20 @@ func File(ctx context.Context, c *client.Client, dlURL, dest string, opt Options
 			opt.PartSize = 4 << 20 // official default
 		}
 	}
-	cookie := cfg.CookieHeader()
-	hc := c.DownloadHTTP()
+	t := newTransfer(ctx, c.DownloadHTTP(), dlURL, cfg.CookieHeader(), opt)
+	t.retire = c.RetireDownloadConns
 
-	total, supportsRange, err := probeSize(ctx, hc, dlURL, cookie)
-	if err != nil {
-		return downloadSingle(ctx, hc, dlURL, cookie, dest, 0, opt)
+	link := t.src.get(ctx)
+	total, supportsRange, etag, err := probeSize(ctx, t.hc, link, t.cookie)
+	if err != nil && ctx.Err() == nil && t.src.forceRefresh(ctx, link, false) {
+		// The link the task was queued with may be dead; without a size the
+		// whole file would go down one stream.
+		total, supportsRange, etag, err = probeSize(ctx, t.hc, t.src.get(ctx), t.cookie)
 	}
+	if err != nil {
+		return t.single(ctx, dest, 0, opt)
+	}
+	t.objTotal, t.etag = total, etag
 	target := total
 	if opt.Limit > 0 && opt.Limit < total {
 		target = opt.Limit
@@ -60,7 +74,7 @@ func File(ctx context.Context, c *client.Client, dlURL, dest string, opt Options
 			// sparse destination is not a completed single-stream download.
 			if supportsRange && target > 0 {
 				opt.Concurrency = c.DownloadConcurrency(ctx, opt.Concurrency)
-				return downloadMultipart(ctx, hc, dlURL, cookie, dest, target, opt)
+				return t.multipart(ctx, dest, target, opt)
 			}
 			opt.Resume = false
 		}
@@ -68,17 +82,21 @@ func File(ctx context.Context, c *client.Client, dlURL, dest string, opt Options
 
 	// Official SUPPORT_PARTITION at >= 8 MiB; keep single stream for smaller.
 	if target > 0 && target < partitionMin {
-		return downloadSingle(ctx, hc, dlURL, cookie, dest, target, opt)
+		return t.single(ctx, dest, target, opt)
 	}
 	if !supportsRange || target <= 0 {
-		return downloadSingle(ctx, hc, dlURL, cookie, dest, target, opt)
+		return t.single(ctx, dest, target, opt)
 	}
 
 	opt.Concurrency = c.DownloadConcurrency(ctx, opt.Concurrency)
-	return downloadMultipart(ctx, hc, dlURL, cookie, dest, target, opt)
+	return t.multipart(ctx, dest, target, opt)
 }
 
 func downloadSingle(ctx context.Context, hc *http.Client, dlURL, cookie, dest string, expected int64, opt Options) error {
+	return newTransfer(ctx, hc, dlURL, cookie, opt).single(ctx, dest, expected, opt)
+}
+
+func (t *transfer) single(ctx context.Context, dest string, expected int64, opt Options) error {
 	if opt.Resume && expected > 0 {
 		if fi, err := os.Stat(dest); err == nil && fi.Size() == expected {
 			if opt.OnProgress != nil {
@@ -88,26 +106,58 @@ func downloadSingle(ctx context.Context, hc *http.Client, dlURL, cookie, dest st
 		}
 	}
 
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	// Three attempts on a link; a new link starts the count again, within
+	// singleAttemptCap in all.
+	attempts, tried, last := 0, 0, ""
+	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := singleAttempt(ctx, hc, dlURL, cookie, dest, expected, opt)
+		link := t.src.get(ctx)
+		if link != last {
+			attempts, last = 0, link
+		}
+		w := t.watch(ctx)
+		err := t.singleOnce(w, link, dest, expected, opt)
+		stalled := w.end()
 		if err == nil {
 			return nil
 		}
-		lastErr = err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		tried++
+		if stalled {
+			err = kinded(errStalled, "download stalled: no data for %s", stallIdle)
+			t.logf("download: single stream stalled, link age %s", t.src.age().Round(time.Second))
+		}
+		if !(isStatus(err, http.StatusForbidden) && t.takeDenied() && t.src.forceRefresh(ctx, link, false)) {
+			attempts++
+		}
+		if attempts >= 3 || tried >= singleAttemptCap {
+			return err
+		}
+		delay := retryDelay
+		if !t.managed {
+			delay = time.Duration(attempts) * 300 * time.Millisecond
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 300 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
-	return lastErr
 }
 
 func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest string, expected int64, opt Options) error {
+	t := newTransfer(ctx, hc, dlURL, cookie, opt)
+	w := t.watch(ctx)
+	defer w.end()
+	return t.singleOnce(w, dlURL, dest, expected, opt)
+}
+
+func (t *transfer) singleOnce(w *attemptWatch, dlURL, dest string, expected int64, opt Options) error {
+	ctx, hc, cookie := w.ctx, t.hc, t.cookie
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return err
@@ -126,9 +176,10 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 		return fmt.Errorf("download: %w", err)
 	}
 	defer resp.Body.Close()
+	w.headers()
 	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return &statusError{resp.StatusCode, fmt.Sprintf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))}
 	}
 	if resumeFrom > 0 && resp.StatusCode == http.StatusOK {
 		// A server may ignore Range. Restart instead of appending a full file.
@@ -137,7 +188,7 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 	if resp.StatusCode == http.StatusPartialContent {
 		start, _, ok := parseContentRange(resp.Header.Get("Content-Range"))
 		if !ok || start != resumeFrom {
-			return fmt.Errorf("unexpected Content-Range %q for offset %d", resp.Header.Get("Content-Range"), resumeFrom)
+			return kinded(errMismatch, "unexpected Content-Range %q for offset %d", resp.Header.Get("Content-Range"), resumeFrom)
 		}
 	}
 
@@ -188,6 +239,7 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 				return werr
 			}
 			done.Add(int64(n))
+			w.touch()
 		}
 		if rerr == io.EOF {
 			break
@@ -203,10 +255,10 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 			return fmt.Errorf("empty body")
 		}
 		if expected > 0 && got < expected {
-			return fmt.Errorf("incomplete: %d/%d in %s", got, expected, time.Since(start).Round(time.Millisecond))
+			return kinded(errIncomplete, "incomplete: %d/%d in %s", got, expected, time.Since(start).Round(time.Millisecond))
 		}
 		if expected > 0 && got > expected {
-			return fmt.Errorf("unexpected size: %d/%d", got, expected)
+			return kinded(errMismatch, "unexpected size: %d/%d", got, expected)
 		}
 	}
 	if opt.OnProgress != nil {
@@ -217,6 +269,11 @@ func singleAttempt(ctx context.Context, hc *http.Client, dlURL, cookie, dest str
 }
 
 func downloadMultipart(ctx context.Context, hc *http.Client, dlURL, cookie, dest string, target int64, opt Options) error {
+	return newTransfer(ctx, hc, dlURL, cookie, opt).multipart(ctx, dest, target, opt)
+}
+
+func (t *transfer) multipart(ctx context.Context, dest string, target int64, opt Options) error {
+	hc, cookie := t.hc, t.cookie
 	flags := os.O_CREATE | os.O_RDWR
 	if !opt.Resume {
 		flags |= os.O_TRUNC
@@ -242,7 +299,7 @@ func downloadMultipart(ctx context.Context, hc *http.Client, dlURL, cookie, dest
 	if target > 64<<20 {
 		warmN = min(opt.Concurrency, 12)
 	}
-	warm(ctx, hc, dlURL, cookie, warmN)
+	warm(ctx, hc, t.src.get(ctx), cookie, warmN)
 
 	type job struct{ start, end int64 }
 	// Buffered job queue: fixed workers pull continuously → no idle gap between parts.
@@ -327,12 +384,7 @@ func downloadMultipart(ctx context.Context, hc *http.Client, dlURL, cookie, dest
 				}
 				// Official opt path: fully buffer part on network, release conn to pool,
 				// then WriteAt — minimizes connection idle time between parts.
-				onByte := func(n int64) { done.Add(n) }
-				n, err := fetchPartBuffered(ctx, hc, dlURL, cookie, f, j.start, j.end, onByte)
-				if err != nil && ctx.Err() == nil {
-					done.Add(-n)
-					n, err = fetchPartBuffered(ctx, hc, dlURL, cookie, f, j.start, j.end, onByte)
-				}
+				err := t.part(ctx, f, j.start, j.end, &done)
 				if err != nil {
 					if ctx.Err() != nil {
 						return
@@ -396,7 +448,7 @@ func downloadMultipart(ctx context.Context, hc *http.Client, dlURL, cookie, dest
 		return runErr
 	}
 	if !complete {
-		return fmt.Errorf("incomplete: %d/%d", have, target)
+		return kinded(errIncomplete, "incomplete: %d/%d", have, target)
 	}
 	// partmap cleanup is best-effort; manager also removes async
 	go func() { _ = os.Remove(partMapPath(dest)) }()
@@ -676,27 +728,33 @@ func parseContentRange(cr string) (start, total int64, ok bool) {
 	return start, total, start >= 0 && end >= start && total > end
 }
 
-func probeSize(ctx context.Context, hc *http.Client, dlURL, cookie string) (int64, bool, error) {
+// probeSize reports the size, whether ranges work, and the object's ETag when
+// the first answer carries one.
+func probeSize(ctx context.Context, hc *http.Client, dlURL, cookie string) (int64, bool, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
-		return 0, false, err
+		return 0, false, "", err
 	}
 	setCDN(req, cookie)
 	req.Header.Set("Range", "bytes=0-0")
 	resp, err := hc.Do(req)
 	if err != nil {
-		return 0, false, fmt.Errorf("probe: %w", err)
+		return 0, false, "", fmt.Errorf("probe: %w", err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
 	resp.Body.Close()
 
 	if resp.StatusCode == 206 {
 		if n, ok := parseContentRangeTotal(resp.Header.Get("Content-Range")); ok {
-			return n, true, nil
+			return n, true, resp.Header.Get("ETag"), nil
 		}
 	}
 	if resp.StatusCode == 200 && resp.ContentLength > 0 {
-		return resp.ContentLength, false, nil
+		return resp.ContentLength, false, resp.Header.Get("ETag"), nil
+	}
+	if resp.StatusCode >= 400 {
+		// The length of an error page is not the size of the file.
+		return 0, false, "", &statusError{resp.StatusCode, fmt.Sprintf("probe: status %d", resp.StatusCode)}
 	}
 
 	req2, err := http.NewRequestWithContext(ctx, http.MethodHead, dlURL, nil)
@@ -705,28 +763,28 @@ func probeSize(ctx context.Context, hc *http.Client, dlURL, cookie string) (int6
 		if resp2, err2 := hc.Do(req2); err2 == nil {
 			cl := resp2.ContentLength
 			resp2.Body.Close()
-			if cl > 0 {
-				return cl, false, nil
+			if cl > 0 && resp2.StatusCode == http.StatusOK {
+				return cl, false, "", nil
 			}
 		}
 	}
 
 	req3, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
-		return 0, false, err
+		return 0, false, "", err
 	}
 	setCDN(req3, cookie)
 	resp3, err := hc.Do(req3)
 	if err != nil {
-		return 0, false, fmt.Errorf("probe get: %w", err)
+		return 0, false, "", fmt.Errorf("probe get: %w", err)
 	}
 	cl := resp3.ContentLength
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp3.Body, 1))
 	resp3.Body.Close()
-	if cl > 0 {
-		return cl, false, nil
+	if cl > 0 && resp3.StatusCode == http.StatusOK {
+		return cl, false, "", nil
 	}
-	return 0, false, fmt.Errorf("cannot determine size (status %d)", resp.StatusCode)
+	return 0, false, "", fmt.Errorf("cannot determine size (status %d)", resp.StatusCode)
 }
 
 func parseContentRangeTotal(cr string) (int64, bool) {
@@ -749,22 +807,42 @@ func parseContentRangeTotal(cr string) (int64, bool) {
 //  2. single WriteAt to disk
 //
 // Progress is reported as bytes arrive from the network so UI speed is continuous.
-func fetchPartBuffered(ctx context.Context, hc *http.Client, dlURL, cookie string, f *os.File, start, end int64, onByte func(int64)) (int64, error) {
+// The answer has to be the range that was asked for, of the object the
+// download started on; anything else would put the wrong bytes in the file.
+func (t *transfer) fetchPartBuffered(w *attemptWatch, dlURL string, f *os.File, start, end int64, onByte func(int64)) (int64, error) {
+	ctx := w.ctx
 	want := end - start + 1
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return 0, err
 	}
-	setCDN(req, cookie)
+	setCDN(req, t.cookie)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	resp, err := hc.Do(req)
+	resp, err := t.hc.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("part %d-%d: %w", start, end, err)
 	}
 	defer resp.Body.Close()
+	w.headers()
 	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-		return 0, fmt.Errorf("part %d-%d status %d %s", start, end, resp.StatusCode, string(b))
+		return 0, &statusError{resp.StatusCode, fmt.Sprintf("part %d-%d status %d %s", start, end, resp.StatusCode, string(b))}
+	}
+	if resp.StatusCode == http.StatusOK && start != 0 {
+		return 0, fmt.Errorf("part %d-%d: server ignored the range", start, end)
+	}
+	if cr := resp.Header.Get("Content-Range"); resp.StatusCode == http.StatusPartialContent && cr != "" {
+		if got, total, ok := parseContentRange(cr); ok {
+			if got != start {
+				return 0, kinded(errMismatch, "part %d-%d: unexpected Content-Range %q", start, end, cr)
+			}
+			if t.objTotal > 0 && total != t.objTotal {
+				return 0, fmt.Errorf("%w: size %d, was %d", errRemoteChanged, total, t.objTotal)
+			}
+		}
+	}
+	if tag := resp.Header.Get("ETag"); tag != "" && t.etag != "" && tag != t.etag {
+		return 0, fmt.Errorf("%w: ETag differs", errRemoteChanged)
 	}
 
 	buf := make([]byte, want)
@@ -781,6 +859,7 @@ func fetchPartBuffered(ctx context.Context, hc *http.Client, dlURL, cookie strin
 		n, rerr := resp.Body.Read(buf[got : got+int64(chunk)])
 		if n > 0 {
 			got += int64(n)
+			w.touch()
 			if onByte != nil {
 				onByte(int64(n))
 			}
@@ -793,7 +872,7 @@ func fetchPartBuffered(ctx context.Context, hc *http.Client, dlURL, cookie strin
 		}
 	}
 	if got != want {
-		return got, fmt.Errorf("part %d-%d short read %d/%d", start, end, got, want)
+		return got, kinded(errShortRead, "part %d-%d short read %d/%d", start, end, got, want)
 	}
 	if _, err := f.WriteAt(buf, start); err != nil {
 		return got, err

@@ -59,21 +59,27 @@ type Client struct {
 func New(cfg *config.Config) *Client {
 	return &Client{
 		cfg: cfg,
-		api: &http.Client{Timeout: 60 * time.Second, Transport: NewBrowserTransport(false)},
+		api: NewSessionHTTP(60 * time.Second),
 		dl: &http.Client{Transport: &limitedTransport{
-			base: NewBrowserTransport(true), slots: downloadSlots,
+			base: NewBrowserTransport(), slots: downloadSlots,
 		}},
 	}
 }
 
 func (c *Client) DownloadHTTP() *http.Client { return c.dl }
-func (c *Client) Config() *config.Config     { return c.cfg }
+
+// RetireDownloadConns moves later CDN requests to new connections; see
+// browserTransport.RetireConnections.
+func (c *Client) RetireDownloadConns() {
+	if r, ok := c.dl.Transport.(interface{ RetireConnections() }); ok {
+		r.RetireConnections()
+	}
+}
+func (c *Client) Config() *config.Config { return c.cfg }
 
 func (c *Client) setCommon(req *http.Request) {
 	device.SetBrowserHeaders(req)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Referer", PanDomain)
-	req.Header.Set("Origin", "https://pan.quark.cn")
 	if ck := c.cfg.CookieHeader(); ck != "" {
 		req.Header.Set("Cookie", ck)
 	}

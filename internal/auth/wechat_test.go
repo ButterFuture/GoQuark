@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/ButterFuture/GoQuark/internal/device"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -48,7 +49,7 @@ func (f *fakeWx) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.refs[r.URL.Path] = r.Referer()
-	if ua := r.UserAgent(); ua != wxUA {
+	if ua := r.UserAgent(); ua != device.SessionUA {
 		f.t.Errorf("%s: User-Agent %q, want the login-window UA", r.URL.Path, ua)
 	}
 	switch r.URL.Path {

@@ -17,6 +17,8 @@ func newTestManager(t *testing.T) *Manager {
 	t.Helper()
 	m := NewManager(client.New(&config.Config{}), t.TempDir())
 	m.SetStatePath(filepath.Join(t.TempDir(), "state.json"))
+	// A failed task ends at once unless the test asks for retries.
+	m.SetAutoRetries(-1)
 	// Registered after the TempDirs, so it runs before they are removed: a
 	// task that winds down or a state write that lands during RemoveAll leaves
 	// the directory non-empty and fails the test that owned it.

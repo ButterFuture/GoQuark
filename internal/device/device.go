@@ -38,23 +38,35 @@ const ClientVersion = "3.24.0"
 // Existing saved names and explicit --nickname values keep their priority.
 const useRealDeviceName = false
 
-// SessionUA is shared by API, login and CDN requests.
+// SessionUA is the one User-Agent of the session: API, login, CDN, uploads
+// and the "ua" field of reports all carry it. The session transport sets it
+// on every request, so no other UA can leave on a Quark connection.
 const SessionUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.24.0 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_information_ch"
 
-// SetBrowserHeaders describes the macOS renderer making a JSON fetch.
+// Origin and Referer are the pan site on every host, without a trailing
+// slash: drive-pc.quark.cn answers any other Origin with 403 "Invalid CORS
+// request". Sec-Fetch-Site is cross-site on every host all the same.
+const (
+	Origin         = "https://pan.quark.cn"
+	Referer        = Origin
+	AcceptLanguage = "zh-CN,zh;q=0.9"
+	AcceptEncoding = "gzip, deflate, br"
+)
+
+// SetBrowserHeaders describes the macOS renderer making a JSON fetch. The
+// session transport decodes the encodings named here.
 func SetBrowserHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", SessionUA)
-	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-	req.Header.Set("Sec-CH-UA", `"Chromium";v="112", "Google Chrome";v="112", "Not:A-Brand";v="99"`)
+	req.Header.Set("Accept-Encoding", AcceptEncoding)
+	req.Header.Set("Accept-Language", AcceptLanguage)
+	req.Header.Set("Sec-CH-UA", `"Not:A-Brand";v="99", "Chromium";v="112"`)
 	req.Header.Set("Sec-CH-UA-Mobile", "?0")
 	req.Header.Set("Sec-CH-UA-Platform", `"macOS"`)
 	req.Header.Set("Sec-Fetch-Dest", "empty")
 	req.Header.Set("Sec-Fetch-Mode", "cors")
-	site := "same-site"
-	if req.URL.Hostname() == "pan.quark.cn" {
-		site = "same-origin"
-	}
-	req.Header.Set("Sec-Fetch-Site", site)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.Header.Set("Origin", Origin)
+	req.Header.Set("Referer", Referer)
 }
 
 // APIUT and login use an encrypted UTDID, never QUARK_WSGUID (the encrypted

@@ -80,14 +80,24 @@ func UserInfo(c *client.Client) (map[string]any, error) {
 	return output.PublicUser(data), nil
 }
 
-// ListDir lists a directory. pdirFID empty/"0" means root.
+// ListDir lists one page of a directory. pdirFID empty/"0" means root.
 func ListDir(c *client.Client, pdirFID string, page, size int) ([]FileEntry, error) {
+	entries, _, err := ListDirPage(c, pdirFID, page, size)
+	return entries, err
+}
+
+// ListDirPage is ListDir that also returns how many entries the directory
+// holds in all (0 when the drive does not say).
+func ListDirPage(c *client.Client, pdirFID string, page, size int) ([]FileEntry, int, error) {
 	if DemoMode {
 		// Screenshot / demo build only (-tags demo). No network list.
 		_ = c
-		_ = page
 		_ = size
-		return mockListDir(pdirFID), nil
+		if page > 1 {
+			return nil, 0, nil
+		}
+		list := mockListDir(pdirFID)
+		return list, len(list), nil
 	}
 	if pdirFID == "" {
 		pdirFID = "0"
@@ -108,20 +118,20 @@ func ListDir(c *client.Client, pdirFID string, page, size int) ([]FileEntry, err
 	q.Set("_sort", "file_type:asc,updated_at:desc")
 	resp, err := c.DoJSON("GET", client.DriveDomain+"/1/clouddrive/file/sort", q, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if ae := authFromBody(resp); ae != nil {
-		return nil, ae
+		return nil, 0, ae
 	}
 	if code, _ := asInt(resp["code"]); code != 0 && code != 200 {
 		// non-zero business code without data
 		if resp["data"] == nil {
-			return nil, fmt.Errorf("list: code=%v message=%v", resp["code"], resp["message"])
+			return nil, 0, fmt.Errorf("list: code=%v message=%v", resp["code"], resp["message"])
 		}
 	}
 	data, _ := resp["data"].(map[string]any)
 	if data == nil {
-		return nil, fmt.Errorf("list: no data: %v", resp["message"])
+		return nil, 0, fmt.Errorf("list: no data: %v", resp["message"])
 	}
 	list, _ := data["list"].([]any)
 	out := make([]FileEntry, 0, len(list))
@@ -130,46 +140,132 @@ func ListDir(c *client.Client, pdirFID string, page, size int) ([]FileEntry, err
 		if m == nil {
 			continue
 		}
-		fe := FileEntry{
-			FID:  str(m["fid"]),
-			Name: str(m["file_name"]),
-			Size: i64(m["size"]),
-			Dir:  i64(m["dir"]) == 1 || i64(m["file_type"]) == 0,
-			Raw:  m,
-		}
-		out = append(out, fe)
+		out = append(out, entryFromRow(m))
 	}
-	return out, nil
+	meta, _ := resp["metadata"].(map[string]any)
+	return out, int(i64(meta["_total"])), nil
+}
+
+// listPageSize is the page size ListAll and ResolveEntry ask for.
+const listPageSize = 200
+
+// maxListPages bounds a walk over one directory: two million entries.
+const maxListPages = 10000
+
+// pager returns one page of a directory and the directory's total.
+type pager func(page int) ([]FileEntry, int, error)
+
+// eachPage calls visit with every page of a directory until visit returns
+// false, the total is reached, or a page brings nothing new. The page length
+// is not a stop signal: the drive may hand out fewer entries than asked for.
+func eachPage(list pager, visit func([]FileEntry) bool) error {
+	seen := map[string]bool{}
+	for page := 1; page <= maxListPages; page++ {
+		entries, total, err := list(page)
+		if err != nil {
+			return err
+		}
+		fresh := 0
+		for _, e := range entries {
+			if !seen[e.FID] {
+				seen[e.FID] = true
+				fresh++
+			}
+		}
+		if fresh == 0 {
+			return nil
+		}
+		if !visit(entries) {
+			return nil
+		}
+		if total > 0 && len(seen) >= total {
+			return nil
+		}
+	}
+	return nil
+}
+
+// ListAll lists a whole directory, page after page.
+func ListAll(c *client.Client, pdirFID string) ([]FileEntry, error) {
+	return collectAll(func(page int) ([]FileEntry, int, error) {
+		return ListDirPage(c, pdirFID, page, listPageSize)
+	})
+}
+
+func collectAll(list pager) ([]FileEntry, error) {
+	var out []FileEntry
+	have := map[string]bool{}
+	err := eachPage(list, func(entries []FileEntry) bool {
+		for _, e := range entries {
+			if !have[e.FID] {
+				have[e.FID] = true
+				out = append(out, e)
+			}
+		}
+		return true
+	})
+	return out, err
+}
+
+// findInDir looks for the entry called name, on whatever page it is.
+func findInDir(list pager, name string) (FileEntry, bool, error) {
+	var hit FileEntry
+	found := false
+	err := eachPage(list, func(entries []FileEntry) bool {
+		for _, e := range entries {
+			if e.Name == name {
+				hit, found = e, true
+				return false
+			}
+		}
+		return true
+	})
+	return hit, found, err
+}
+
+// entryFromRow turns one row of a listing into a FileEntry. The drive gives
+// updated_at in milliseconds; FileEntry carries Unix seconds.
+func entryFromRow(m map[string]any) FileEntry {
+	return FileEntry{
+		FID:     str(m["fid"]),
+		Name:    str(m["file_name"]),
+		Size:    i64(m["size"]),
+		Dir:     i64(m["dir"]) == 1 || i64(m["file_type"]) == 0,
+		Updated: i64(m["updated_at"]) / 1000,
+		Raw:     m,
+	}
 }
 
 // ResolvePath walks path components from root and returns fid of final node.
 func ResolvePath(c *client.Client, path string) (fid string, isDir bool, err error) {
-	path = cleanPath(path)
-	if path == "/" || path == "" {
-		return "0", true, nil
+	e, err := ResolveEntry(c, path)
+	if err != nil {
+		return "", false, err
 	}
-	parts := splitPath(path)
-	cur := "0"
-	var last FileEntry
-	for _, name := range parts {
-		entries, err := ListDir(c, cur, 1, 200)
+	return e.FID, e.Dir, nil
+}
+
+// ResolveEntry walks path from the root and returns the entry it names, with
+// its size. The root itself is a directory with fid "0". A name is looked for
+// on every page of its parent, not only the first.
+func ResolveEntry(c *client.Client, path string) (FileEntry, error) {
+	path = cleanPath(path)
+	last := FileEntry{FID: "0", Dir: true, Path: "/"}
+	for _, name := range splitPath(path) {
+		parent := last.FID
+		e, found, err := findInDir(func(page int) ([]FileEntry, int, error) {
+			return ListDirPage(c, parent, page, listPageSize)
+		}, name)
 		if err != nil {
-			return "", false, err
-		}
-		found := false
-		for _, e := range entries {
-			if e.Name == name {
-				last = e
-				cur = e.FID
-				found = true
-				break
-			}
+			return FileEntry{}, err
 		}
 		if !found {
-			return "", false, fmt.Errorf("path not found: %s (missing %s)", path, name)
+			return FileEntry{}, fmt.Errorf("path not found: %s (missing %s)", path, name)
 		}
+		last = e
 	}
-	return last.FID, last.Dir, nil
+	last.Path = path
+	return last, nil
 }
 
 // GetDownloadURL requests CDN url for fid (PC download API).
@@ -184,14 +280,39 @@ func GetDownloadURL(c *client.Client, fid string) (downloadURL string, size int6
 	if err != nil {
 		return "", 0, err
 	}
-	// handle code 23018 etc
-	if msg, _ := resp["message"].(string); msg != "" {
-		if code := resp["code"]; fmt.Sprint(code) != "0" && code != nil && fmt.Sprint(code) != "200" {
-			// still try data
+	return downloadAnswer(resp)
+}
+
+// downloadAnswer reads a download answer. A refusal (23018 and the like)
+// comes with a code and no link and is returned as *CodeError; a link is
+// used whatever the code says.
+func downloadAnswer(resp map[string]any) (downloadURL string, size int64, err error) {
+	downloadURL, size, err = downloadPayload(resp)
+	if downloadURL == "" {
+		if code := i64(resp["code"]); code != 0 && code != 200 {
+			return "", 0, &CodeError{Code: int(code), Message: strings.TrimSpace(str(resp["message"]))}
 		}
 	}
-	data := resp["data"]
-	switch v := data.(type) {
+	return downloadURL, size, err
+}
+
+// CodeError is the drive API declining a request: the answer carries a
+// non-zero code and no data to use.
+type CodeError struct {
+	Code    int
+	Message string
+}
+
+func (e *CodeError) Error() string {
+	if e.Message == "" {
+		return fmt.Sprintf("download refused (code %d)", e.Code)
+	}
+	return fmt.Sprintf("download refused (code %d): %s", e.Code, e.Message)
+}
+
+// downloadPayload reads the link and size out of a download answer.
+func downloadPayload(resp map[string]any) (string, int64, error) {
+	switch v := resp["data"].(type) {
 	case []any:
 		if len(v) == 0 {
 			return "", 0, fmt.Errorf("empty download data: %v", resp)

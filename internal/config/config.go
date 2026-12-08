@@ -49,6 +49,9 @@ type Config struct {
 	// MaxDownloads is how many files download at once; the rest queue.
 	// 0 → 3, at most 10.
 	MaxDownloads int `json:"max_downloads,omitempty"`
+	// DownloadRetries is how many times a failed download is tried again by
+	// itself. 0 (or absent) → 3, negative → never, at most 10.
+	DownloadRetries int `json:"download_retries,omitempty"`
 	// DownloadDir is where files are saved. Empty → system Downloads/GoQuark.
 	// Example: "/home/chen/Downloads/GoQuark"
 	DownloadDir string `json:"download_dir,omitempty"`

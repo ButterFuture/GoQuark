@@ -148,7 +148,9 @@ func bindSession(mgr *download.Manager, cfgPath string, logf func(string, ...any
 	mgr.ResolveURL = func(fid string) (string, int64, error) {
 		return api.GetDownloadURL(c, fid)
 	}
+	mgr.Logf = logf
 	mgr.SetMaxLive(cfg.MaxDownloads)
+	mgr.SetAutoRetries(cfg.DownloadRetries)
 	mgr.SetDestDir(cfg.EffectiveDownloadDir())
 }
 

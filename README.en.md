@@ -15,8 +15,8 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.3.0-blue">
-  <img alt="go" src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go">
+  <img alt="version" src="https://img.shields.io/badge/version-1.4.0-blue">
+  <img alt="go" src="https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go">
   <img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey">
 </p>
@@ -96,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/i
 Default path: `~/.local/bin/goquark` (or `/usr/local/bin` if writable). Options:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.3.0
+curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.4.0
 curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --dir ~/.local/bin
 ```
 
@@ -116,8 +116,8 @@ Upgrade with `brew upgrade goquark`; `goquark update` and the TUI's update use i
 4. `chmod +x` and place it on your `PATH` as `goquark`
 
 ```bash
-chmod +x goquark_1.3.0_linux_amd64
-sudo mv goquark_1.3.0_linux_amd64 /usr/local/bin/goquark
+chmod +x goquark_1.4.0_linux_amd64
+sudo mv goquark_1.4.0_linux_amd64 /usr/local/bin/goquark
 ```
 
 After install, **start with the TUI**:
@@ -181,6 +181,7 @@ goquark version
 | Default download dir | `~/Downloads/GoQuark` (`download_dir` / `GOQUARK_DOWNLOAD_DIR`) |
 | Files downloading at once | 3 by default, the rest queue; `max_downloads` in the config sets 1–10, MCP can change it too |
 | Part workers per file | `concurrency` in the config file, 1–12, applies to any account; left out, it is 4 for ordinary accounts and 12 for members. Downloads share a cap of 12 CDN requests; MCP can change it too |
+| Automatic retries | A failed download is retried 3 times, after 10 s, 30 s and 90 s; while it waits it is back in the queue and holds no download slot. `download_retries` in the config sets 1–10, a negative value turns it off, MCP can change it too. An expired login, a file the drive refuses and local disk errors are not retried |
 
 New downloads use parts from 8 MiB; smaller files use one stream with resume. Existing multipart tasks keep their part maps. See [PC client compatibility](docs/CLIENT_COMPATIBILITY.md) for device identity and the remaining differences.
 
@@ -266,7 +267,7 @@ stdio server: host runs `goquark mcp` (**absolute path** required).
 | `goquark_download` | Download |
 | `goquark_downloads` | Task list |
 | `goquark_download_control` | Pause / resume / cancel |
-| `goquark_download_settings` | Read / change files downloading at once (`max_downloads`); saved to the config by default |
+| `goquark_download_settings` | Read / change files downloading at once (`max_downloads`) and automatic retries of failed downloads (`retries`); saved to the config by default |
 | `goquark_check_update` | Check update |
 | `goquark_update` | Apply update (`apply=true`) |
 
@@ -278,7 +279,7 @@ stdio server: host runs `goquark mcp` (**absolute path** required).
 
 | Item | Detail |
 |------|--------|
-| Source of truth | Root [`VERSION`](VERSION) (currently **1.3.0**) |
+| Source of truth | Root [`VERSION`](VERSION) (currently **1.4.0**) |
 | Build inject | `scripts/build.sh` / CI via `-ldflags` |
 | Local `go run` | Shows `dev` if not injected |
 
@@ -290,7 +291,7 @@ goquark version
 
 Version numbers follow semver: a release with only fixes raises the last number (1.1.0 → 1.1.1), one that adds or changes features raises the middle one (1.1.x → 1.2.0), and the first is kept for breaking changes. Up to 1.0.6 every release raised the last number; 1.1.0 is where the rule starts.
 
-Release flow: ship features → bump `VERSION` → tag `v1.3.0` → CI / Release.
+Release flow: ship features → bump `VERSION` → tag `v1.4.0` → CI / Release.
 
 ---
 

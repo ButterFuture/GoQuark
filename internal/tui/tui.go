@@ -474,7 +474,7 @@ func (m model) loadCurrent() tea.Cmd {
 	cur := m.current()
 	cl := m.client
 	return func() tea.Msg {
-		entries, err := api.ListDir(cl, cur.fid, 1, 500)
+		entries, err := api.ListAll(cl, cur.fid)
 		return loadedMsg{entries: entries, err: err, path: cur.path}
 	}
 }
@@ -1766,7 +1766,7 @@ func (m model) downloadMenuItems() []menuEntry {
 		}
 	} else if r != nil {
 		switch r.tasks[0].Status {
-		case download.StatusRunning, download.StatusQueued, download.StatusFinalizing, download.StatusRetrying:
+		case download.StatusRunning, download.StatusQueued, download.StatusFinalizing:
 			items = append(items, menuEntry{id: "dl_pause", label: "暂停此任务"})
 			items = append(items, menuEntry{id: "dl_cancel", label: "取消此任务"})
 		case download.StatusPausing:
@@ -2391,7 +2391,7 @@ func planDownloads(ctx context.Context, cl *client.Client, mgr download.Controll
 				}
 			} else {
 				switch existing.Status {
-				case download.StatusRunning, download.StatusQueued, download.StatusFinalizing, download.StatusPausing, download.StatusRetrying:
+				case download.StatusRunning, download.StatusQueued, download.StatusFinalizing, download.StatusPausing:
 					focusID = existing.ID
 					notes = append(notes, fmt.Sprintf("「%s」已在下载中", name))
 					continue
@@ -2643,7 +2643,7 @@ func (m model) viewDownloads() string {
 		for _, s := range r.tasks {
 			files++
 			switch s.Status {
-			case download.StatusRunning, download.StatusFinalizing, download.StatusRetrying:
+			case download.StatusRunning, download.StatusFinalizing:
 				runningN++
 			case download.StatusQueued:
 				queuedN++
@@ -2689,7 +2689,7 @@ func progressBar(filled, total int, st download.Status, bg string) string {
 	switch st {
 	case download.StatusDone:
 		fillFG = "42" // green
-	case download.StatusPaused, download.StatusPausing, download.StatusRetrying:
+	case download.StatusPaused, download.StatusPausing:
 		fillFG = "214" // orange
 	case download.StatusError:
 		fillFG = "196" // red
@@ -2774,7 +2774,7 @@ func (m model) renderDownloadItem(s download.Snapshot, focused bool, dlRoot stri
 	pct := ""
 	if s.Total > 0 {
 		pct = fmt.Sprintf("  %.1f%%", s.Percent)
-	} else if s.Status == download.StatusRunning || s.Status == download.StatusRetrying {
+	} else if s.Status == download.StatusRunning {
 		pct = "  …"
 	}
 	size := ""
@@ -2783,10 +2783,10 @@ func (m model) renderDownloadItem(s download.Snapshot, focused bool, dlRoot stri
 	}
 	// elapsed + ETA
 	timeInfo := ""
-	if s.Elapsed > 0 || s.Status == download.StatusRunning || s.Status == download.StatusRetrying || s.Status == download.StatusDone {
+	if s.Elapsed > 0 || s.Status == download.StatusRunning || s.Status == download.StatusDone {
 		el := download.FormatDuration(s.Elapsed)
 		switch s.Status {
-		case download.StatusRunning, download.StatusQueued, download.StatusRetrying:
+		case download.StatusRunning, download.StatusQueued:
 			if s.HasETA {
 				timeInfo = fmt.Sprintf("  已用 %s · 剩余 %s", el, download.FormatDuration(s.ETA))
 			} else if s.Elapsed > 0 {
@@ -2813,6 +2813,17 @@ func (m model) renderDownloadItem(s download.Snapshot, focused bool, dlRoot stri
 				timeInfo = fmt.Sprintf("  用时 %s", el)
 			}
 		}
+	}
+
+	// A task being retried by itself says which retry it is and, while it
+	// waits, how long until the next attempt. The reason stays in the note
+	// that MCP and the CLI print.
+	if s.Note != "" {
+		label, _, _ := strings.Cut(s.Note, "：")
+		if wait := time.Until(s.RetryAt); s.Status == download.StatusQueued && wait > 0 {
+			label += " · " + download.FormatDuration(wait+time.Second/2) + " 后"
+		}
+		timeInfo += "  " + label
 	}
 
 	// meta (percent/speed/size/time): dim gray normally → white when focused
