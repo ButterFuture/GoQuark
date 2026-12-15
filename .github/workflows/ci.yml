@@ -82,9 +82,14 @@ jobs:
           if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
           OUT="dist/goquark_${VERSION}_${GOOS}_${GOARCH}${EXT}"
           mkdir -p dist
+          if [ "$GOOS" = "darwin" ]; then ./scripts/build-launcher-stub.sh "$GOARCH"; fi
           go build -trimpath \
             -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${DATE}" \
             -o "$OUT" ./cmd/goquark
+          # macOS builds must carry the GoQuark.app launcher.
+          if [ "$GOOS" = "darwin" ] && ! grep -q "goquark-launcher-stub/1" "$OUT"; then
+            echo "::error::$OUT has no GoQuark.app launcher stub"; exit 1
+          fi
           echo "Built $OUT"
           ls -lh "$OUT"
 

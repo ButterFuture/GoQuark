@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -20,6 +21,17 @@ func launcherModel(t *testing.T) (model, string) {
 	launcherDir = func() string { return dir }
 	launcher.LSRegister = ""
 	t.Cleanup(func() { launcherDir, launcher.LSRegister = prevDir, prevReg })
+	// A plain `go test` has no launcher stub embedded; any signed Mach-O
+	// stands in, and this test binary is one.
+	prevStub := launcher.StubOverride
+	t.Cleanup(func() { launcher.StubOverride = prevStub })
+	if exe, err := os.Executable(); err != nil {
+		t.Fatal(err)
+	} else if b, err := os.ReadFile(exe); err != nil {
+		t.Fatal(err)
+	} else {
+		launcher.StubOverride = b
+	}
 	cfg, err := config.Load(t.TempDir() + "/config.json")
 	if err != nil {
 		t.Fatal(err)

@@ -10,6 +10,14 @@ is kept for changes that break existing setups.
 
 ## [Unreleased]
 
+## [1.4.1] — 2026-12-15
+
+### Fixed
+- On Apple Silicon Macs without Rosetta, opening GoQuark.app no longer asks
+  to install Rosetta. A GoQuark.app added by an older version is rebuilt the
+  next time `goquark tui` starts, or right away with `goquark app install`.
+  Thanks to @li01452 for the report (#7)
+
 ## [1.4.0] — 2026-12-08
 
 ### Added

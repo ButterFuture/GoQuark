@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.4.0-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.4.1-blue">
   <img alt="go" src="https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go">
   <img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey">
@@ -96,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/i
 Default path: `~/.local/bin/goquark` (or `/usr/local/bin` if writable). Options:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.4.0
+curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --version v1.4.1
 curl -fsSL https://raw.githubusercontent.com/ButterFuture/GoQuark/main/scripts/install.sh | bash -s -- --dir ~/.local/bin
 ```
 
@@ -116,8 +116,8 @@ Upgrade with `brew upgrade goquark`; `goquark update` and the TUI's update use i
 4. `chmod +x` and place it on your `PATH` as `goquark`
 
 ```bash
-chmod +x goquark_1.4.0_linux_amd64
-sudo mv goquark_1.4.0_linux_amd64 /usr/local/bin/goquark
+chmod +x goquark_1.4.1_linux_amd64
+sudo mv goquark_1.4.1_linux_amd64 /usr/local/bin/goquark
 ```
 
 After install, **start with the TUI**:
@@ -279,7 +279,7 @@ stdio server: host runs `goquark mcp` (**absolute path** required).
 
 | Item | Detail |
 |------|--------|
-| Source of truth | Root [`VERSION`](VERSION) (currently **1.4.0**) |
+| Source of truth | Root [`VERSION`](VERSION) (currently **1.4.1**) |
 | Build inject | `scripts/build.sh` / CI via `-ldflags` |
 | Local `go run` | Shows `dev` if not injected |
 
@@ -291,7 +291,7 @@ goquark version
 
 Version numbers follow semver: a release with only fixes raises the last number (1.1.0 → 1.1.1), one that adds or changes features raises the middle one (1.1.x → 1.2.0), and the first is kept for breaking changes. Up to 1.0.6 every release raised the last number; 1.1.0 is where the rule starts.
 
-Release flow: ship features → bump `VERSION` → tag `v1.4.0` → CI / Release.
+Release flow: ship features → bump `VERSION` → tag `v1.4.1` → CI / Release.
 
 ---
 

@@ -72,6 +72,8 @@ func cmdApp(args []string) {
 			fmt.Printf("%s 已存在，但不是 GoQuark 生成的。\n", st.Path)
 		case st.Missing:
 			fmt.Printf("已添加：%s\n但它启动的 %s 已不存在，运行 goquark app install 重新生成。\n", st.Path, st.Target)
+		case st.Outdated:
+			fmt.Printf("已添加：%s\n它是旧版启动器，运行 goquark app install 重新生成。\n", st.Path)
 		default:
 			fmt.Printf("已添加：%s\n启动: %s tui\n", st.Path, st.Target)
 		}

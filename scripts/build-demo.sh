@@ -28,6 +28,13 @@ LDFLAGS=(
   -X "main.BuildDate=${DATE}"
 )
 
+GOOS="$(go env GOOS)"
+GOARCH="$(go env GOARCH)"
+# macOS: the GoQuark.app launcher stub goquark embeds.
+if [[ "$GOOS" == "darwin" ]]; then
+  "$ROOT/scripts/build-launcher-stub.sh" "$GOARCH"
+fi
+
 echo "building goquarkdemo ${VERSION} (${COMMIT}) → ${OUT}  [-tags demo]"
 CGO_ENABLED=0 \
   go build -tags demo -trimpath -ldflags "${LDFLAGS[*]}" -o "$OUT" ./cmd/goquark

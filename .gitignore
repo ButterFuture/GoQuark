@@ -9,3 +9,7 @@ config.json
 .DS_Store
 dist/
 bin/
+
+# GoQuark.app launcher stub, built by scripts/build-launcher-stub.sh
+/internal/launcher/stubbin/*/*
+!/internal/launcher/stubbin/*/.gitkeep

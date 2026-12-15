@@ -20,6 +20,7 @@ import (
 	"github.com/ButterFuture/GoQuark/internal/device"
 	"github.com/ButterFuture/GoQuark/internal/dlsvc"
 	"github.com/ButterFuture/GoQuark/internal/download"
+	"github.com/ButterFuture/GoQuark/internal/launcher"
 	"github.com/ButterFuture/GoQuark/internal/output"
 	"github.com/ButterFuture/GoQuark/internal/tui"
 	"github.com/ButterFuture/GoQuark/internal/update"
@@ -676,6 +677,8 @@ func cmdDownloads(args []string) {
 
 func cmdTUI(args []string) {
 	cfg, _, _ := loadCfg(args)
+	// A GoQuark.app from an older version is rebuilt in place. Best effort.
+	_, _ = launcher.Upgrade(launcher.DefaultDir())
 	if err := tui.Run(cfg, tui.Options{Version: Version}); err != nil {
 		fatal(err)
 	}

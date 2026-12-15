@@ -1,14 +1,19 @@
 // Package launcher writes the optional macOS GoQuark.app: a small bundle in
 // ~/Applications that opens `goquark tui` in Terminal, so the TUI can be
-// started from Finder, Launchpad or the Dock. The bundle holds no binary — it
-// runs the installed goquark — so updates never have to touch it, and since it
-// is written locally rather than downloaded, Gatekeeper has nothing to block.
+// started from Finder, Launchpad or the Dock. Its executable is a small native
+// program embedded in goquark for its own architecture (./stub), so Apple
+// Silicon runs it without Rosetta; it opens the bundle's .command file in
+// Terminal. The bundle does not hold goquark itself — it runs the installed
+// one — so updates never have to touch it, and since it is written locally
+// rather than downloaded, Gatekeeper has nothing to block: an ad-hoc
+// signature is all it needs.
 package launcher
 
 import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +36,9 @@ const AppName = "GoQuark.app"
 
 // ErrUnsupported is returned off macOS.
 var ErrUnsupported = errors.New("the GoQuark.app launcher is for macOS only")
+
+// ErrNoStub means this goquark was built without the launcher stub.
+var ErrNoStub = errors.New("this goquark build has no GoQuark.app launcher; build it with scripts/build.sh")
 
 // ErrForeign means a GoQuark.app exists that this package did not write.
 var ErrForeign = errors.New("a GoQuark.app that GoQuark did not create is already there; move it away first")
@@ -57,6 +65,10 @@ type Status struct {
 	Ours    bool   `json:"ours"`             // written by GoQuark
 	Target  string `json:"target,omitempty"` // binary it starts
 	Missing bool   `json:"target_missing,omitempty"`
+	// Outdated marks a launcher from an older goquark whose executable is
+	// not a native program (a shell script, which makes macOS ask for
+	// Rosetta on Apple Silicon); it is rebuilt.
+	Outdated bool `json:"outdated,omitempty"`
 }
 
 // Installed reports whether dir has a GoQuark launcher.
@@ -78,6 +90,7 @@ func Inspect(dir string) Status {
 		return st
 	}
 	st.Ours = true
+	st.Outdated = !isMachO(filepath.Join(app, "Contents", "MacOS", exeName))
 	cmd, err := os.ReadFile(filepath.Join(app, "Contents", "Resources", "goquark-tui.command"))
 	if err == nil {
 		st.Target = commandTarget(string(cmd))
@@ -106,10 +119,56 @@ func commandTarget(script string) string {
 	return ""
 }
 
+// isMachO reports whether path starts with a Mach-O (thin or universal) magic.
+func isMachO(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var b [4]byte
+	if _, err := io.ReadFull(f, b[:]); err != nil {
+		return false
+	}
+	switch string(b[:]) {
+	case "\xca\xfe\xba\xbe", "\xcf\xfa\xed\xfe", "\xce\xfa\xed\xfe":
+		return true
+	}
+	return false
+}
+
 // shellQuote quotes s for /bin/sh.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
+
+// exeName is the bundle's executable, the stub.
+const exeName = "GoQuark"
+
+// stubName is the stub's file name inside stubbin/<goos>_<goarch>.
+const stubName = "goquark-launcher-stub"
+
+// StubOverride replaces the embedded stub. Tests set it, here and in
+// packages that install launchers, when the build embedded none.
+var StubOverride []byte
+
+// stub returns the launcher program for this goquark's architecture.
+func stub() ([]byte, error) {
+	if StubOverride != nil {
+		return StubOverride, nil
+	}
+	if stubDir == "" {
+		return nil, ErrNoStub
+	}
+	b, err := stubFS.ReadFile(stubDir + "/" + stubName)
+	if err != nil || len(b) == 0 {
+		return nil, ErrNoStub
+	}
+	return b, nil
+}
+
+// codesign signs the bundle; it ships with macOS.
+var codesign = "/usr/bin/codesign"
 
 const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -118,20 +177,15 @@ const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleName</key><string>GoQuark</string>
   <key>CFBundleDisplayName</key><string>GoQuark</string>
   <key>CFBundleIdentifier</key><string>` + BundleID + `</string>
-  <key>CFBundleExecutable</key><string>GoQuark</string>
+  <key>CFBundleExecutable</key><string>` + exeName + `</string>
   <key>CFBundleIconFile</key><string>goquark</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>1</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>2</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>
-`
-
-// Terminal opens a .command file in a new window without asking for
-// permission to be scripted.
-const launchScript = `#!/bin/sh
-exec /usr/bin/open -a Terminal "$(dirname "$0")/../Resources/goquark-tui.command"
 `
 
 // Install writes dir/GoQuark.app starting bin (an absolute path). An existing
@@ -148,6 +202,10 @@ func Install(dir, bin string) (string, error) {
 		return "", fmt.Errorf("%w: %s", ErrForeign, st.Path)
 	}
 	app := st.Path
+	exe, err := stub()
+	if err != nil {
+		return "", err
+	}
 	// Build next to the destination, then swap, so a failure never leaves a
 	// half-written bundle where the old one was.
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -158,18 +216,19 @@ func Install(dir, bin string) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
+	stage := filepath.Join(tmp, AppName)
 	files := []struct {
 		rel  string
 		data []byte
 		mode os.FileMode
 	}{
 		{"Contents/Info.plist", []byte(infoPlist), 0o644},
-		{"Contents/MacOS/GoQuark", []byte(launchScript), 0o755},
+		{"Contents/MacOS/" + exeName, exe, 0o755},
 		{"Contents/Resources/goquark-tui.command", []byte("#!/bin/sh\nclear\nexec " + shellQuote(bin) + " tui\n"), 0o755},
 		{"Contents/Resources/goquark.icns", icon, 0o644},
 	}
 	for _, f := range files {
-		p := filepath.Join(tmp, filepath.FromSlash(f.rel))
+		p := filepath.Join(stage, filepath.FromSlash(f.rel))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return "", err
 		}
@@ -180,15 +239,20 @@ func Install(dir, bin string) (string, error) {
 			return "", err
 		}
 	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		return "", err
+	// Apple Silicon runs only signed code; an ad-hoc signature over the whole
+	// bundle is enough for one written locally.
+	if out, err := exec.Command(codesign, "--force", "--sign", "-", stage).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("codesign: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.Command(codesign, "--verify", "--strict", stage).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("codesign --verify: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	if st.Exists {
 		if err := os.RemoveAll(app); err != nil {
 			return "", err
 		}
 	}
-	if err := os.Rename(tmp, app); err != nil {
+	if err := os.Rename(stage, app); err != nil {
 		return "", err
 	}
 	refresh(app, false)
@@ -212,6 +276,22 @@ func InstallSelf(dir string) (string, error) {
 		return "", fmt.Errorf("locate goquark: %w", err)
 	}
 	return Install(dir, bin)
+}
+
+// Upgrade rebuilds an outdated GoQuark launcher in dir for the running
+// goquark; it does nothing when there is none or it is current. It reports
+// whether it rebuilt one.
+func Upgrade(dir string) (bool, error) {
+	if !Supported() {
+		return false, nil
+	}
+	if st := Inspect(dir); !st.Exists || !st.Ours || !st.Outdated {
+		return false, nil
+	}
+	if _, err := InstallSelf(dir); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Remove deletes a GoQuark launcher from dir. Nothing there is not an error;
